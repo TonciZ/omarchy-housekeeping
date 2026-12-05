@@ -1,5 +1,5 @@
 [Unit]
-Description=Housekeeping: fold the process accounting log into usage.json, copy UFW rules
+Description=Housekeeping: copy UFW rules, list unowned programs and leftover folders
 
 [Service]
 Type=oneshot

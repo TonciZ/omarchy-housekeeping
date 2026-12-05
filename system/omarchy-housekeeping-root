@@ -1,9 +1,8 @@
 #!/usr/bin/python3 -I
 """omarchy-housekeeping-root: the parts of housekeeping that need root. Run by systemd only.
 
-  omarchy-housekeeping-root accounting    switch the kernel's process accounting on (at boot)
-  omarchy-housekeeping-root usage         fold the accounting log into usage.json, start a fresh log, copy UFW
-                                  rules, list unowned programs and folders left by removed apps
+  omarchy-housekeeping-root usage    copy the UFW rules, list unowned programs and folders left by
+                                     removed apps (process accounting is off in this copy: ACCOUNTING)
 
 Writes /var/lib/omarchy-housekeeping/{usage,inventory,ufw}.json, readable by root and wheel only.
 Never deletes anything it finds.
@@ -63,6 +62,9 @@ def acct(path):
 # Process accounting is one switch for the whole machine. If another service runs it (the
 # `acct` package), we never take it over: we only read that service's log, and the
 # uninstaller leaves accounting alone. OWNER marks that we switched it on ourselves.
+# The public plugin ships with this off: Linux can't say who owns accounting right now,
+# so a helper that switches it can never be sure it isn't replacing someone else's setup.
+ACCOUNTING = False
 FOREIGN_UNITS = ("psacct.service", "acct.service")
 FOREIGN_LOG = Path("/var/log/account/pacct")
 OWNER = LIB / "accounting-owner"
@@ -76,6 +78,8 @@ def foreign_accounting():
 
 
 def accounting():
+    if not ACCOUNTING:
+        return
     other = foreign_accounting()
     if other:
         OWNER.unlink(missing_ok=True)
@@ -91,6 +95,9 @@ def accounting():
 def usage():
     """Fold the log into {program: last seen} and per-day start counts. Our own log is
     swapped for a fresh one; another service's log is only read, from where we stopped."""
+    if not ACCOUNTING:
+        refresh()
+        return
     data = load_json(LIB / "usage.json", {})
     other = foreign_accounting()
     if other:
@@ -151,7 +158,11 @@ def usage():
     save_json(LIB / "usage.json", data)
     if old:
         old.unlink(missing_ok=True)  # only after the data is safely written
+    refresh()
 
+
+def refresh():
+    """The parts that don't need process accounting: firewall rules and the inventory."""
     try:
         save_json(LIB / "ufw.json", ufw_rules())
     except Exception as e:

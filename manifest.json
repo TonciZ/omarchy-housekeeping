@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.tonciz.housekeeping",
   "name": "Housekeeping",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "Tonči Žižić",
   "license": "MIT",
   "description": "Watches for what silently slows the system down (runaway processes, leftovers from coding agents, restart loops, growing folders, log spam, open ports, startup changes) and cleans caches and old packages on one click.",

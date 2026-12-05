@@ -124,36 +124,27 @@ class Ufw(unittest.TestCase):
 
 
 
-class ForeignAccounting(unittest.TestCase):
-    """When the acct package runs process accounting, the system part must not take it over."""
+class NoAccounting(unittest.TestCase):
+    """The public system part must never switch the machine-wide process accounting."""
 
-    def record(self, comm, btime):
-        values = [0, 3, 0, 1000, 1000, 0, 0, 0, btime, 0.0] + [0] * 8 + [comm.encode()]
-        return root.RECORD.pack(*values)
-
-    def test_reads_the_other_log_and_never_switches_accounting(self):
+    def test_accounting_is_off_and_never_switched(self):
+        self.assertFalse(root.ACCOUNTING)
         tmp = Path(tempfile.mkdtemp(prefix="hk-acct-"))
-        log = tmp / "pacct"
-        log.write_bytes(self.record("vim", 1_800_000_000) + self.record("htop", 1_800_000_100))
-        with mock.patch.object(root, "LIB", tmp / "lib"), mock.patch.object(root, "OWNER", tmp / "lib/owner"), \
-                mock.patch.object(root, "FOREIGN_LOG", log), \
-                mock.patch.object(root, "foreign_accounting", return_value="acct.service"), \
-                mock.patch.object(root, "acct") as switch, mock.patch.object(root, "save_json") as save, \
-                mock.patch.object(root, "ufw_rules", return_value=[]), mock.patch.object(root, "inventory"):
-            (tmp / "lib").mkdir()
+        with mock.patch.object(root, "LIB", tmp), mock.patch.object(root, "acct") as switch, \
+                mock.patch.object(root, "save_json") as save, mock.patch.object(root, "ufw_rules", return_value=[]), \
+                mock.patch.object(root, "inventory") as inv:
             root.accounting()
             root.usage()
-            first = save.call_args_list[0].args[1]
-            self.assertEqual(sorted(first["seen"]), ["htop", "vim"])
-            self.assertEqual(first["accounting_by"], "acct.service")
-            switch.assert_not_called()
-            self.assertFalse((tmp / "lib/owner").exists())
-            with open(log, "ab") as f:
-                f.write(self.record("nano", 1_800_000_200))
-            with mock.patch.object(root, "load_json", return_value=first):
-                root.usage()
-            second = [c.args[1] for c in save.call_args_list if c.args[0].name == "usage.json"][-1]
-            self.assertEqual(second["last_records"], 1, "only the new record is read")
+        switch.assert_not_called()
+        self.assertNotIn("usage.json", [c.args[0].name for c in save.call_args_list])
+        inv.assert_called_once()
+
+    def test_unused_programs_count_from_the_first_check(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+        (hk.STATE / "usage-since.json").unlink(missing_ok=True)
+        result = hk.check_usage(dict(hk.DEFAULTS))
+        self.assertEqual(result["tracked_days"], 0.0)
+        self.assertFalse(result["accounting"])
 
 
 if __name__ == "__main__":

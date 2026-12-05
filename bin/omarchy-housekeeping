@@ -986,11 +986,16 @@ def omarchy_base():
 def check_usage(cfg):
     """Tiers of unused programs, only once 30 days are tracked; earlier lists would be wrong."""
     usage = load_json(ROOT_DIR / "usage.json", {})
-    if not usage.get("since"):
-        return {}
     now = time.time()
-    tracked = (now - usage["since"]) / DAY
-    result = {"tracked_days": round(tracked, 1), "since": usage["since"]}
+    # Without process accounting (no system part), the samples of what runs every 10 minutes
+    # are the only source, counted from the first check.
+    local = load_json(STATE / "usage-since.json", None)
+    if local is None:
+        local = {"t": now}
+        save_json(STATE / "usage-since.json", local)
+    since = usage.get("since") or local["t"]
+    tracked = (now - since) / DAY
+    result = {"tracked_days": round(tracked, 1), "since": since, "accounting": bool(usage.get("since"))}
     if tracked < 30:
         return result
     seen = dict(usage.get("seen", {}))

@@ -23,10 +23,9 @@ echo
 
 cat <<'TEXT'
 Optional system part (needs sudo). It adds:
-  - "Unused programs": the kernel's process accounting, to list programs you never run
   - programs in /usr/bin that no package installed, and big leftover folders in /var/lib
   - a startup-change check of the sudo rules, and firewall (ufw) ports unused for 30 days
-It installs /usr/local/bin/omarchy-housekeeping-root and two system units.
+It installs /usr/local/bin/omarchy-housekeeping-root and a timer that runs it every 6 hours.
 Its results are readable by the wheel group only. It never deletes anything.
 TEXT
 read -r -p "Install the system part now? [y/N] " answer
@@ -34,7 +33,7 @@ if [[ "${answer,,}" == y* ]]; then
   sudo install -m755 "$DIR/system/omarchy-housekeeping-root" /usr/local/bin/omarchy-housekeeping-root
   sudo install -m644 "$DIR"/systemd/system/omarchy-housekeeping-* /etc/systemd/system/
   sudo systemctl daemon-reload
-  sudo systemctl enable --now omarchy-housekeeping-accounting.service omarchy-housekeeping-usage.timer
+  sudo systemctl enable --now omarchy-housekeeping-usage.timer
   sudo systemctl start omarchy-housekeeping-usage.service
   echo "System part installed. Remove it any time with: bash \"$DIR/uninstall.sh\""
 else

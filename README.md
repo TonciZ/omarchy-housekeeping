@@ -22,7 +22,8 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
 - **Wrong place.** New files or folders straight in your home folder.
 - **Disk.** Disk space, btrfs running out of room for new blocks, big new files.
 - **Security fixes** waiting to be installed (with `arch-audit`, optional).
-- **Unused programs** after 30 days (optional system part).
+- **Unused programs** after 30 days of watching what runs. It looks every 10 minutes, so a
+  command that only runs for a second can be missed: treat the list as suggestions.
 
 The broom is plain when all is well, yellow or red when something needs you, with a
 count. Click it for the panel.
@@ -59,19 +60,15 @@ within a minute or two.
 At the end the installer asks whether to add the system part. Say no and everything
 above still works. Say yes and it also:
 
-- turns on the kernel's process accounting, which records every program that runs, so
-  the panel can list programs you haven't used in 30, 60 or 90 days (from 30 days on).
-  If the `acct` package already runs process accounting, Housekeeping leaves it alone and
-  only reads its log
 - lists programs in `/usr/bin` that no package installed, and big folders in `/var/lib`
   that no installed package owns (often left by a removed app)
 - watches the sudo rules (`/etc/sudoers`, `/etc/sudoers.d`), which a normal user can't read
 - reports firewall (ufw) openings nothing has used for 30 days
 
-It installs `/usr/local/bin/omarchy-housekeeping-root` and two system units. They write
-to `/var/lib/omarchy-housekeeping`, readable by root and the `wheel` group only, because
-process accounting sees the programs of every user on the machine. The system part
-never deletes anything. You can add it later by running the installer again.
+It installs `/usr/local/bin/omarchy-housekeeping-root` and a timer that runs it every 6
+hours. It writes to `/var/lib/omarchy-housekeeping`, readable by root and the `wheel`
+group only. The system part never deletes anything and never changes system settings
+(it does not use the kernel's process accounting). You can add it later by running the installer again.
 
 ## Clean up
 
@@ -134,7 +131,6 @@ The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-hous
 | Findings, samples and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
 | Settings | `~/.config/omarchy-housekeeping/config.json` |
 | System part results | `/var/lib/omarchy-housekeeping/` (root and `wheel` only) |
-| Process accounting log | `/var/log/omarchy-housekeeping/` (root only) |
 
 You can read the latest report as text with `omarchy-housekeeping text`.
 
@@ -146,8 +142,7 @@ omarchy plugin remove io.github.tonciz.housekeeping
 ```
 
 The uninstaller stops the timers and removes the system part if it is there (asks for
-sudo). It keeps your findings and settings. Add `--purge` to delete them too. It switches
-process accounting off only if Housekeeping switched it on.
+sudo). It keeps your findings and settings. Add `--purge` to delete them too.
 
 ## Requirements
 
