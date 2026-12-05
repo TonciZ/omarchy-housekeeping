@@ -1,0 +1,10 @@
+[Unit]
+Description=Housekeeping: daily check (report only, never deletes)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-housekeeping daily
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=20
+TimeoutStartSec=15min

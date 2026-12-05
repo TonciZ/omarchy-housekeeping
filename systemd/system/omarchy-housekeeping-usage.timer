@@ -1,0 +1,9 @@
+[Unit]
+Description=Fold the process accounting log every 6 hours
+
+[Timer]
+OnBootSec=30min
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target

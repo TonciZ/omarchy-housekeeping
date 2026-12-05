@@ -1,0 +1,8 @@
+[Unit]
+Description=Rebuild the housekeeping report when root's scan or usage data changes
+
+[Path]
+PathChanged=/var/lib/omarchy-housekeeping/
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,1582 @@
+#!/usr/bin/python3 -I
+"""omarchy-housekeeping: find what silently weighs the system down, report it, never fix it alone.
+
+  omarchy-housekeeping quick        CPU/RAM per app, pressure, leftovers, restart loops, disk (every 10 min)
+  omarchy-housekeeping hourly       folder growth, log spam, ports, autostart and startup-file changes
+  omarchy-housekeeping daily        security fixes, big and unfinished files, slow drag, unused programs
+  omarchy-housekeeping report       merge the section files (and root's files) into report.json
+  omarchy-housekeeping act ID [N]   carry out a finding's action after checking it again (the widget)
+  omarchy-housekeeping clean KEY..  clean the ticked items of the clean list (the widget's Clean button)
+  omarchy-housekeeping ignore KEY   stop showing one finding        housekeeping unignore KEY
+  omarchy-housekeeping text | json  print the last report
+
+Findings go to $XDG_STATE_HOME/omarchy-housekeeping/report.json. Nothing is deleted or killed
+except through `act` and `clean`, which only the user starts, from the widget.
+"""
+
+import fcntl
+import hashlib
+import json
+import shlex
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+os.umask(0o077)
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "omarchy-housekeeping"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "omarchy-housekeeping"
+CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache")
+ROOT_DIR = Path("/var/lib/omarchy-housekeeping")
+UID = os.getuid()
+CLK = os.sysconf("SC_CLK_TCK")
+PAGE = os.sysconf("SC_PAGE_SIZE")
+GB = 1024 ** 3
+MB = 1024 ** 2
+DAY = 86400
+
+DEFAULTS = {
+    "cpu_warn_pct": 50,
+    "cpu_alert_pct": 150,
+    "hot_samples": 2,
+    "unit_anon_warn_gb": 4,
+    "leak_growth_gb": 1.0,
+    "leak_window_h": 6,
+    "disk_warn_pct": 90,
+    "disk_alert_pct": 95,
+    "btrfs_unallocated_warn_gb": 2,
+    "mem_avail_alert_pct": 8,
+    "swap_warn_pct": 60,
+    "psi_mem_warn": 10,
+    "psi_io_warn": 25,
+    "psi_cpu_warn": 50,
+    "leftover_hours": 2,
+    "restart_loop": 3,
+    "journal_lines_per_hour": 3000,
+    "growth_gb_24h": 1.0,
+    "big_state_gb": 2.0,
+    "big_file_gb": 1.0,
+    "partial_file_mb": 100,
+    "cache_dir_offer_mb": 100,
+    "drag_cpu_hours": 1.5,
+    "exec_per_day": 20000,
+    "audit_wait_days": 3,
+    "notify_warn_after_min": 60,
+    "growth_dirs": ["~/.local/state", "~/.cache", "~/.config", "/tmp", "/var/tmp"],
+    "share_exclude": ["Steam"],
+    "bigfile_exclude": ["~/.local/share/Steam", "~/.local/share/Trash"],
+    # A Markdown table whose first column lists the ports you expect to be open ("" = none).
+    "ports_file": "",
+    "known_ports": [],
+    # A copy of the root script to compare the installed one with ("" = no check).
+    "root_copy": "",
+    "quiet_apps": ["steam", "steamwebhelper", "gamescope", "obs", "HandBrake", "ghb"],
+    "ignore": [],
+}
+
+# Never offer kill/stop on these: stopping them ends the desktop session or its sound.
+CRITICAL_UNITS = re.compile(r"^(wayland-wm@|pipewire|wireplumber|xdg-desktop-portal|dbus|"
+                            r"at-spi|gnome-keyring|omarchy-shell|quickshell|init\.scope|session-)")
+CRITICAL_COMMS = {"Hyprland", "quickshell", "pipewire", "pipewire-pulse", "wireplumber", "systemd",
+                  "dbus-broker", "dbus-daemon", "Xwayland", "uwsm", "sddm", "greetd"}
+# Findings that must stay visible: ignoring them is how malware would hide.
+NO_IGNORE = ("disk:root:alert", "unowned:", "autostart:", "persist:", "root-script", "stale:", "error:")
+
+LEFTOVER_PATTERNS = [
+    (r"--headless", "headless browser"),
+    (r"ms-playwright|playwright", "Playwright browser"),
+    (r"-m\s+http\.server|SimpleHTTPServer", "Python web server"),
+    (r"\bvite\b", "Vite dev server"),
+    (r"\bnext\s+(dev|start)\b|next-server", "Next.js server"),
+    (r"\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|watch|preview)\b", "dev script"),
+    (r"\buvicorn\b|\bgunicorn\b|flask\s+run|manage\.py\s+runserver", "Python app server"),
+    (r"\b(hugo|jekyll)\s+serve", "static site server"),
+    (r"live-server|browser-sync|http-server|\bserve\s+-", "static web server"),
+    (r"\bnodemon\b|--watch\b|\bwatchexec\b|\bentr\b", "file watcher"),
+    (r"\btail\s+-[fF]\b", "tail -f"),
+    (r"\bsleep\s+(infinity|\d{4,})", "long sleep"),
+    (r"\bwhile\s+true\b|\bwhile\s*:\s*;", "endless shell loop"),
+    (r"\binotifywait\b.*-m", "folder watcher"),
+    (r"\bdocker\s+(compose\s+)?(up|run)\b", "docker run"),
+]
+SHELLS = {"bash", "sh", "zsh", "fish", "dash"}
+WRAPPERS = {"setsid", "nohup", "timeout", "env", "sudo", "uv", "npx"}
+SHELL_LOOPS = {"endless shell loop", "long sleep"}
+INTERPRETERS = {"python3", "python", "bash", "sh", "zsh", "node", "perl", "ruby", "bun", "deno"}
+GENERIC_TOOLS = {"bash", "sh", "zsh", "dash", "grep", "cat", "sed", "awk", "gawk", "head", "tail", "cut",
+                 "tr", "date", "env", "ls", "wc", "sort", "uniq", "basename", "dirname", "readlink",
+                 "mkdir", "rm", "cp", "mv", "stat", "test", "[", "true", "false", "xargs", "find", "jq"}
+AGENT_NAMES = re.compile(r"^(claude|codex|opencode|omarchy-agent.*|aider|gemini|crush|goose|cursor-agent|amp)$")
+LEVELS = {"info": 0, "warn": 1, "alert": 2}
+PERIODS = {"quick": 600, "hourly": 3600, "daily": DAY}
+
+
+# ---------------------------------------------------------------- helpers
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+@contextmanager
+def locked():
+    """One writer at a time: timers, the path unit and the widget all rebuild the report."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+CONFIG_ERROR = []
+
+
+def config():
+    cfg = dict(DEFAULTS)
+    path = CONFIG / "config.json"
+    if path.exists():
+        try:
+            cfg.update(json.loads(path.read_text()))
+        except (OSError, ValueError) as e:
+            CONFIG_ERROR.append(str(e))
+    return cfg
+
+
+def run(cmd, timeout=60):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+        return out.stdout
+    except Exception:
+        return ""
+
+
+def run_bytes(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout).stdout
+    except Exception:
+        return b""
+
+
+def expand(p):
+    return Path(os.path.expanduser(p))
+
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB", "MB") else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def dur(s):
+    s = int(s)
+    if s >= DAY:
+        return f"{s // DAY}d {s % DAY // 3600}h"
+    if s >= 3600:
+        return f"{s // 3600}h {s % 3600 // 60}m"
+    return f"{s // 60}m"
+
+
+def tilde(p):
+    return str(p).replace(str(HOME), "~", 1)
+
+
+def short(path):
+    """Last part of a path, for titles; the full path goes in the detail."""
+    parts = [x for x in tilde(path).split("/") if x]
+    generic = {"sha256", "blobs", "data", "objects", "models", "files", "cache", "tmp"}
+    name = parts[-1] if parts else str(path)
+    if re.fullmatch(r"[0-9a-f]{16,}", name):
+        owner = next((x for x in reversed(parts[:-1])
+                      if x.lower() not in generic and not re.fullmatch(r"[0-9a-f]{8,}", x)), "?")
+        return f"{owner} file"
+    return name if len(name) <= 30 else name[:27] + "…"
+
+
+def finding(key, level, section, title, detail="", actions=None, ref=None, resource=None):
+    """key: what Ignore remembers. id: this exact finding (key + ref), what act looks up."""
+    return {"key": key, "id": f"{key}@{ref}" if ref else key, "level": level, "section": section,
+            "title": title, "detail": detail, "actions": actions or [], "resource": resource,
+            "ignorable": not key.startswith(NO_IGNORE)}
+
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def uptime():
+    return float(read("/proc/uptime").split()[0])
+
+
+def boot_id():
+    return read("/proc/sys/kernel/random/boot_id").strip()
+
+
+def guarded(name, errors, fn, *args):
+    """Run one check; a crash becomes a finding instead of freezing the whole section."""
+    try:
+        return fn(*args)
+    except Exception as e:
+        errors.append(f"{name}: {type(e).__name__}: {e}")
+        return None
+
+
+# ---------------------------------------------------------------- processes
+
+def proc_info(pid):
+    try:
+        stat = read(f"/proc/{pid}/stat")
+        rparen = stat.rindex(")")
+        comm = stat[stat.index("(") + 1:rparen]
+        fields = stat[rparen + 2:].split()
+        st = os.stat(f"/proc/{pid}")
+        cmd = read(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+        cg = read(f"/proc/{pid}/cgroup").strip().split("::")[-1]
+        return {
+            "pid": int(pid), "comm": comm, "state": fields[0], "ppid": int(fields[1]),
+            "cputime": (int(fields[11]) + int(fields[12])) / CLK,
+            "start": int(fields[19]), "age": uptime() - int(fields[19]) / CLK,
+            "rss": int(fields[21]) * PAGE, "uid": st.st_uid, "cmd": cmd or comm, "cgroup": cg,
+        }
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def all_procs():
+    procs = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            info = proc_info(name)
+            if info:
+                procs[info["pid"]] = info
+    return procs
+
+
+def exe_name(pid):
+    try:
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe")).replace(" (deleted)", "")
+    except OSError:
+        return ""
+
+
+def ancestry(pid, procs):
+    chain, seen = [], set()
+    p = procs.get(pid)
+    while p and p["ppid"] > 1 and p["ppid"] not in seen:
+        seen.add(p["ppid"])
+        p = procs.get(p["ppid"])
+        if p:
+            chain.append(p["comm"])
+    return chain
+
+
+def pretty_unit(u):
+    u = re.sub(r"\\x2d", "-", u)
+    u = re.sub(r"-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|-[0-9a-f]{8,}(?=\.)", "", u)
+    if u.startswith("wayland-wm@"):
+        return "Hyprland"
+    m = re.match(r"snap\.([^.]+)\.", u)
+    if m:
+        return m.group(1)
+    m = re.match(r"app-(?:Hyprland-)?(.+?)(?:@[^.]*)?(?:-\d+|-[0-9a-f]{32})?\.(scope|service)$", u)
+    if m:
+        return m.group(1)
+    return re.sub(r"\.(service|scope)$", "", u)
+
+
+def critical(unit, comm=""):
+    return bool(CRITICAL_UNITS.match(unit)) or comm in CRITICAL_COMMS
+
+
+# ---------------------------------------------------------------- quick
+
+CG_ROOTS = [Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"),
+            Path("/sys/fs/cgroup/system.slice"), Path("/sys/fs/cgroup/machine.slice")]
+
+
+def cgroup_units():
+    units = {}
+    for root in CG_ROOTS:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, _ in os.walk(root):
+            name = os.path.basename(dirpath)
+            if dirpath == str(root) or not name.endswith((".service", ".scope")):
+                continue
+            dirnames[:] = []
+            m = re.search(r"usage_usec (\d+)", read(f"{dirpath}/cpu.stat"))
+            a = re.search(r"^anon (\d+)", read(f"{dirpath}/memory.stat"), re.M)
+            if m:
+                units[dirpath] = {"usec": int(m.group(1)), "anon": int(a.group(1)) if a else 0,
+                                  "name": name, "system": "system.slice" in dirpath}
+    return units
+
+
+def btrfs_unallocated():
+    """Space btrfs can still hand out as new chunks; `df` can't see when this runs out."""
+    base = Path("/sys/fs/btrfs")
+    if not base.exists():
+        return None
+    for fs in base.iterdir():
+        if fs.name == "features" or not (fs / "allocation").exists():
+            continue
+        size = sum(int(read(d / "size") or 0) * 512 for d in (fs / "devices").iterdir())
+        used = sum(int(read(fs / "allocation" / t / "disk_total") or 0) for t in ("data", "metadata", "system"))
+        if size:
+            return size - used
+    return None
+
+
+def check_quick(cfg, errors):
+    now, mono, boot = time.time(), time.monotonic(), boot_id()
+    findings, top = [], []
+    prev = load_json(STATE / "samples.json", {})
+    same_boot = prev.get("boot") == boot
+    interval = mono - prev.get("mono", 0) if same_boot else -1
+    usable = 120 <= interval <= 1800
+    rerun = same_boot and 0 <= interval < 120 and prev.get("units")
+    procs = all_procs()
+    units = cgroup_units()
+    pu = prev.get("units", {}) if same_boot else {}
+    pproc = prev.get("proc_cpu", {}) if same_boot else {}
+    hot = prev.get("hot", {})
+    new_hot = {}
+    quiet = set(cfg["quiet_apps"])
+
+    members = {}
+    for p in procs.values():
+        members.setdefault("/sys/fs/cgroup" + p["cgroup"], []).append(p)
+
+    def busiest(path):
+        """The process in this unit that used the most CPU since the last sample (not lifetime)."""
+        best, best_d = None, -1
+        for p in members.get(path, []):
+            old = pproc.get(str(p["pid"]))
+            d = p["cputime"] - old[1] if old and old[0] == p["start"] else p["cputime"] / max(p["age"], 1) * interval
+            if d > best_d:
+                best, best_d = p, d
+        return best
+
+    for path, u in units.items():
+        if u["name"].endswith(".scope") and members.get(path):
+            u["label"] = max(members[path], key=lambda p: p["rss"])["comm"]
+        else:
+            u["label"] = pretty_unit(u["name"])
+
+    day = time.strftime("%Y-%m-%d")
+    cpu_day = prev.get("cpu_day", {})
+    cpu_day = {d: v for d, v in cpu_day.items() if d >= time.strftime("%Y-%m-%d", time.localtime(now - 2 * DAY))}
+    today = cpu_day.setdefault(day, {})
+
+    for path, u in units.items():
+        label = u["label"]
+        if u["name"].startswith("omarchy-housekeeping"):
+            continue  # our own jobs run at idle priority on purpose
+        if usable and path in pu and u["usec"] >= pu[path]["usec"]:
+            secs = (u["usec"] - pu[path]["usec"]) / 1e6
+            pct = secs / interval * 100
+            if not u["name"].startswith("app-"):
+                today[label] = round(today.get(label, 0) + secs, 1)
+            top.append({"name": label, "unit": u["name"], "cpu": round(pct, 1), "anon": u["anon"]})
+            if pct >= cfg["cpu_warn_pct"] and label not in quiet:
+                new_hot[path] = hot.get(path, 0) + 1
+                if new_hot[path] >= cfg["hot_samples"]:
+                    p = busiest(path)
+                    level = "alert" if pct >= cfg["cpu_alert_pct"] else "warn"
+                    actions, who = [], ""
+                    if p:
+                        exe = exe_name(p["pid"])
+                        who = f" Busiest: {p['comm']} (PID {p['pid']}{', ' + exe if exe and exe != p['comm'] else ''})."
+                    if critical(u["name"], p["comm"] if p else ""):
+                        who += " Part of the desktop, so no stop button."
+                    else:
+                        if p and p["uid"] == UID:
+                            actions.append({"kind": "kill", "pid": p["pid"], "start": p["start"], "label": f"Stop {p['comm']}"})
+                        if u["name"].endswith(".service") and not u["system"]:
+                            actions.append({"kind": "stop-unit", "unit": u["name"], "label": "Stop service"})
+                    findings.append(finding(
+                        f"cpu:{label}:{level}", level, "Load", f"{label} uses {pct:.0f}% CPU",
+                        f"Busy for {new_hot[path] * interval / 60:.0f}+ minutes.{who}", actions,
+                        ref=u["name"], resource="cpu"))
+        if u["anon"] >= cfg["unit_anon_warn_gb"] * GB and label not in quiet:
+            findings.append(finding(f"mem:{label}", "warn", "Load", f"{label} holds {human(u['anon'])} of RAM",
+                                    "", ref=u["name"], resource="ram"))
+
+    # Leak detector: one RAM sample per unit per hour; only consecutive hours count.
+    history = prev.get("anon_hist", {})
+    hour = int(now // 3600)
+    for path, u in units.items():
+        h = history.get(path, [])
+        if not h or h[-1][0] != hour:
+            h.append([hour, u["anon"]])
+        history[path] = h[-24:]
+    history = {k: v for k, v in history.items() if k in units}
+    window = cfg["leak_window_h"]
+    for path, h in history.items():
+        span = h[-(window + 1):]
+        if len(span) < window + 1 or span[-1][0] - span[0][0] != window:
+            continue
+        rising = all(b[1] >= a[1] for a, b in zip(span, span[1:]))
+        growth = span[-1][1] - span[0][1]
+        if rising and growth >= cfg["leak_growth_gb"] * GB and units[path]["label"] not in quiet:
+            label = units[path]["label"]
+            findings.append(finding(f"leak:{label}", "warn", "Load", f"{label} keeps growing in RAM",
+                                    f"+{human(growth)} in {window} hours, now {human(span[-1][1])}. Probably a memory leak; restarting it frees the RAM.",
+                                    ref=units[path]["name"], resource="ram"))
+
+    def psi(kind):
+        m = re.search(r"some avg10=[\d.]+ avg60=[\d.]+ avg300=([\d.]+)", read(f"/proc/pressure/{kind}"))
+        return float(m.group(1)) if m else 0.0
+    pressure = {k: psi(k) for k in ("cpu", "memory", "io")}
+    for kind, limit, res in (("memory", cfg["psi_mem_warn"], "ram"), ("io", cfg["psi_io_warn"], "disk"),
+                             ("cpu", cfg["psi_cpu_warn"], "cpu")):
+        if pressure[kind] >= limit:
+            word = {"memory": "memory", "io": "the disk", "cpu": "the processor"}[kind]
+            findings.append(finding(f"psi:{kind}", "warn", "Load", f"Programs keep waiting for {word}",
+                                    f"{pressure[kind]:.0f}% of the last 5 minutes. The Busiest list shows who is using it.",
+                                    resource=res))
+
+    ticks = [int(x) for x in read("/proc/stat").split("\n", 1)[0].split()[1:9]]
+    busy, total_ticks = sum(ticks) - ticks[3] - ticks[4], sum(ticks)
+    cpu_pct = None
+    if same_boot and prev.get("cpu_total") and total_ticks > prev["cpu_total"]:
+        cpu_pct = round((busy - prev["cpu_busy"]) * 100 / (total_ticks - prev["cpu_total"]), 1)
+
+    meminfo = dict(re.findall(r"^(\w+):\s+(\d+)", read("/proc/meminfo"), re.M))
+    total, avail = int(meminfo.get("MemTotal", 1)), int(meminfo.get("MemAvailable", 1))
+    swap_t, swap_f = int(meminfo.get("SwapTotal", 0)), int(meminfo.get("SwapFree", 0))
+    mem = {"total": total * 1024, "available": avail * 1024, "swap_used": (swap_t - swap_f) * 1024,
+           "swap_total": swap_t * 1024}
+    if avail * 100 / total < cfg["mem_avail_alert_pct"]:
+        findings.append(finding("mem:low", "alert", "Load", "RAM is almost full", f"Only {human(avail * 1024)} free.",
+                                resource="ram"))
+    if swap_t and (swap_t - swap_f) * 100 / swap_t >= cfg["swap_warn_pct"]:
+        findings.append(finding("swap:high", "warn", "Load", "Swap is heavily used",
+                                f"{human((swap_t - swap_f) * 1024)} of {human(swap_t * 1024)}.", resource="ram"))
+
+    findings += guarded("leftovers", errors, leftovers, procs, cfg) or []
+
+    zombies = {str(p["pid"]): p["ppid"] for p in procs.values() if p["state"] == "Z"}
+    lasting = [pid for pid in zombies if pid in prev.get("zombies", {})]
+    if len(lasting) >= 3:
+        parents = sorted({procs[zombies[z]]["comm"] for z in lasting if zombies[z] in procs})
+        findings.append(finding("zombies", "info", "Left running", f"{len(lasting)} finished processes not cleaned up",
+                                f"Their parent never collected them: {', '.join(parents) or '?'}. Harmless, but the parent is buggy."))
+
+    restarts = {}
+    if True:
+        for scope in ("--system", "--user"):
+            out = run(["systemctl", scope, "show", "--type=service", "--all", "-p", "Id,NRestarts,ActiveState", "*"], 30)
+            for block in out.strip().split("\n\n"):
+                kv = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+                uid = kv.get("Id")
+                if not uid:
+                    continue
+                key = f"{scope[2:]}:{uid}"
+                n = int(kv.get("NRestarts", "0") or 0)
+                restarts[key] = n
+                before = prev.get("restarts", {}).get(key, n) if same_boot else n
+                user = scope == "--user"
+                if not rerun and n - before >= cfg["restart_loop"]:
+                    stop = [{"kind": "stop-unit", "unit": uid, "label": "Stop service"}] if user and not critical(uid) else []
+                    findings.append(finding(f"loop:{key}", "warn", "Services", f"{pretty_unit(uid)} keeps restarting",
+                                            f"{n - before} restarts in {max(interval, 0) / 60:.0f} minutes. Details: journalctl {'--user ' if user else ''}-u {uid}",
+                                            stop))
+                if kv.get("ActiveState") == "failed":
+                    findings.append(finding(f"failed:{key}", "warn", "Services", f"{pretty_unit(uid)} has failed",
+                                            f"Details: journalctl {'--user ' if user else ''}-u {uid}"))
+
+    du = shutil.disk_usage("/")
+    pct = du.used * 100 / du.total
+    disk = {"total": du.total, "used": du.used, "free": du.free, "pct": round(pct, 1)}
+    if pct >= cfg["disk_alert_pct"]:
+        findings.append(finding("disk:root:alert", "alert", "Disk", f"Disk is {pct:.0f}% full",
+                                f"{human(du.free)} left. Tick what to clean below.", resource="disk"))
+    elif pct >= cfg["disk_warn_pct"]:
+        # × on this one snoozes it until the disk is 3% fuller (see set_ignore), it doesn't hide it for good.
+        findings.append(finding("disk:root:warn", "warn", "Disk", f"Disk is {pct:.0f}% full",
+                                f"{human(du.free)} left. Tick what to clean below, or dismiss until it gets 3% fuller.",
+                                resource="disk"))
+    unalloc = btrfs_unallocated()
+    disk["btrfs_unallocated"] = unalloc
+    if unalloc is not None and unalloc < cfg["btrfs_unallocated_warn_gb"] * GB:
+        findings.append(finding("disk:btrfs", "warn", "Disk", "Disk is about to say \"full\" early",
+                                f"Btrfs has only {human(unalloc)} left for new blocks, even though more looks free. Free some space, then: sudo btrfs balance start -dusage=50 /",
+                                resource="disk"))
+
+    top.sort(key=lambda t: t["cpu"], reverse=True)
+    if rerun:
+        # Run again too soon (Check now right after a timer): keep the last CPU picture and the
+        # running hot streaks, or a building alert would start over and the list would go empty.
+        old = load_json(STATE / "section-quick.json", {})
+        top = old.get("top_cpu", [])
+        findings += [f for f in old.get("findings", []) if f["key"].startswith("cpu:")]
+        cpu_pct = old.get("cpu_pct")
+        sample = {k: prev[k] for k in ("mono", "units", "hot", "proc_cpu", "cpu_busy", "cpu_total") if k in prev}
+    else:
+        sample = {"mono": mono, "units": {k: {"usec": v["usec"]} for k, v in units.items()}, "hot": new_hot,
+                  "proc_cpu": {str(p["pid"]): [p["start"], p["cputime"]] for p in procs.values()},
+                  "cpu_busy": busy, "cpu_total": total_ticks}
+    if rerun:
+        restarts = prev.get("restarts", restarts)  # keep the baseline the next loop check compares with
+    sample.update({"boot": boot, "anon_hist": history, "zombies": zombies, "restarts": restarts, "cpu_day": cpu_day})
+    save_json(STATE / "samples.json", sample)
+
+    guarded("seen", errors, record_running, procs)
+
+    by_ram = sorted(({"name": u["label"], "anon": u["anon"]} for u in units.values()),
+                    key=lambda t: t["anon"], reverse=True)[:6]
+    return {"findings": findings, "top_cpu": top[:6], "top_ram": by_ram, "pressure": pressure,
+            "cpu_pct": cpu_pct, "memory": mem, "disk": disk}
+
+
+def leftovers(procs, cfg):
+    """Long-running helpers an agent or a script started and forgot."""
+    findings = []
+    user_systemd = {p["pid"] for p in procs.values() if p["comm"] == "systemd" and p["uid"] == UID}
+    for p in procs.values():
+        if p["uid"] != UID or p["age"] < cfg["leftover_hours"] * 3600 or p["state"] == "Z":
+            continue
+        if p["cgroup"].endswith(".service") and "/app.slice/app-" not in p["cgroup"]:
+            continue
+        what = next((label for pat, label in LEFTOVER_PATTERNS if re.search(pat, p["cmd"])), None)
+        if not what or (p["comm"] in SHELLS and what not in SHELL_LOOPS):
+            continue
+        chain = ancestry(p["pid"], procs)
+        agent = next((c for c in chain if AGENT_NAMES.match(c)), None)
+        # Orphaned: nothing but shells between it and systemd, so whoever started it is gone.
+        orphan = p["ppid"] in user_systemd or p["ppid"] == 1 or (
+            bool(chain) and chain[-1] == "systemd" and all(c in SHELLS | WRAPPERS for c in chain[:-1]))
+        if what == "headless browser" and not (agent or orphan) and chain[:1] and chain[0] in ("chrome", "chromium", "brave"):
+            continue
+        if not (agent or orphan or what in ("headless browser", "Playwright browser")):
+            continue
+        origin = f"started by {agent}" if agent else "whoever started it has exited"
+        findings.append(finding(
+            f"leftover:{p['comm']}:{re.sub(r'[0-9]+', '#', p['cmd'][:80])}", "warn", "Left running",
+            f"{what} running for {dur(p['age'])}",
+            f"{p['cmd'][:160]} (PID {p['pid']}, {origin}, {human(p['rss'])} RAM)",
+            [{"kind": "kill", "pid": p["pid"], "start": p["start"], "label": "Stop it"}],
+            ref=f"{p['pid']}:{p['start']}", resource="ram"))
+    return findings
+
+
+def record_running(procs):
+    """What runs right now, for the unused-programs list. Kernel accounting only sees programs
+    that exit, and records `python3` for a Python script, so this fills both gaps."""
+    path = STATE / "seen.json"
+    seen = load_json(path, {})
+    now = int(time.time())
+    for p in procs.values():
+        if p["uid"] != UID and p["uid"] != 0:
+            continue
+        names = {p["comm"]}
+        exe = exe_name(p["pid"])
+        if exe:
+            names.add(exe)
+        argv = read(f"/proc/{p['pid']}/cmdline").split("\0")
+        if exe in INTERPRETERS or p["comm"] in INTERPRETERS:
+            script = next((a for a in argv[1:] if a and not a.startswith("-")), "")
+            if script:
+                names.add(os.path.basename(script))
+        m = re.search(r"--app=https?://([^/\s]+)", " ".join(argv))
+        if m:
+            names.add(f"webapp:{m.group(1)}")
+        m = re.search(r"app-flatpak-([\w.-]+?)-\d+\.scope", p["cgroup"])
+        if m:
+            names.add(f"flatpak:{m.group(1)}")
+        m = re.search(r"snap\.([^.]+)\.", p["cgroup"])
+        if m:
+            names.add(f"snap:{m.group(1)}")
+        for n in names:
+            seen[n] = now
+    if len(seen) > 8000:
+        seen = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:6000])
+    save_json(path, seen)
+
+
+# ---------------------------------------------------------------- hourly
+
+def du_children(path, exclude=()):
+    path = expand(path)
+    if not path.exists():
+        return {}
+    cmd = ["nice", "-n", "19", "ionice", "-c", "3", "du", "-x", "-b", "--max-depth=1", str(path)]
+    cmd += [f"--exclude={e}" for e in exclude]
+    sizes = {}
+    for line in run(cmd, 300).splitlines():
+        size, _, p = line.partition("\t")
+        if size.isdigit():
+            sizes[p] = int(size)
+    return sizes
+
+
+def parse_ports_doc(cfg):
+    known = set()
+    for line in (read(expand(cfg["ports_file"])) if cfg["ports_file"] else "").splitlines():
+        if not line.startswith("|") or line.startswith("|---"):
+            continue
+        for a, b in re.findall(r"(\d+)(?:-(\d+))?", line.split("|")[1]):
+            lo, hi = int(a), int(b or a)
+            if hi - lo < 200:
+                known.update(range(lo, hi + 1))
+    return known
+
+
+def listeners():
+    """{(proto, port): {"loop": bool, "addrs": [...], "name": str}} merged across addresses."""
+    out = {}
+    for line in run(["ss", "-tulnpH"]).splitlines():
+        cols = line.split()
+        if len(cols) < 5:
+            continue
+        proto, local = cols[0], cols[4]
+        addr, _, port = local.rpartition(":")
+        if not port.isdigit():
+            continue
+        a = addr.strip("[]")
+        loop = a.startswith(("127.", "::1")) or addr.endswith("%lo")
+        tail = "%tailscale" in addr or a.startswith(("100.", "fd7a:115c:a1e0"))
+        proc = re.search(r'\(\("([^"]+)"', line)
+        e = out.setdefault((proto, int(port)), {"loop": True, "tailnet": True, "addrs": [], "name": None})
+        e["loop"] &= loop
+        e["tailnet"] &= tail or loop
+        e["addrs"].append(addr)
+        e["name"] = e["name"] or (proc.group(1) if proc else None)
+    return out
+
+
+def check_ports(cfg):
+    findings = []
+    known = parse_ports_doc(cfg) | {int(p) for p in cfg["known_ports"] if str(p).isdigit()}
+    open_ = listeners()
+    # Whatever listens when the checks first run counts as expected (like the startup
+    # baseline): a fresh install shouldn't greet you with a warning per running service.
+    base_path = STATE / "ports-baseline.json"
+    base = load_json(base_path, None)
+    if base is None:
+        base = sorted(f"{pr}:{p}" for pr, p in open_)
+        save_json(base_path, base)
+    expected = set(base)
+    for (proto, port), e in open_.items():
+        if port in known or f"{proto}:{port}" in expected or e["loop"] or e["tailnet"]:
+            continue
+        if proto == "udp" and (port >= 32768 or port in (5353, 546, 68)):
+            continue
+        name = e["name"] or "a system program"
+        findings.append(finding(f"port:{proto}:{port}", "warn", "Network",
+                                f"{name} accepts connections from the network",
+                                f"Port {port}/{proto} on {', '.join(sorted(set(e['addrs'])))}. It opened after the checks were set up and isn't on your list of expected ports: check what it is, then stop it or dismiss this."))
+
+    # Firewall openings nothing has listened on for 30 days (root copies the rules every 6 hours).
+    state_path = STATE / "ufw-seen.json"
+    seen = load_json(state_path, {})
+    now = time.time()
+    ports_up = {(pr, p) for pr, p in open_}
+    for rule in load_json(ROOT_DIR / "ufw.json", []):
+        lo, hi, protos = rule["lo"], rule["hi"], rule["protos"]
+        k = f"{lo}-{hi}/{'+'.join(protos)}"
+        entry = seen.setdefault(k, {"first": now, "last": None})
+        if any((pr, p) in ports_up for pr in protos for p in range(lo, hi + 1)):
+            entry["last"] = now
+        since = entry["last"] or entry["first"]
+        if now - since > 30 * DAY:
+            ports = f"{lo}" if lo == hi else f"{lo}-{hi}"
+            findings.append(finding(f"ufw-idle:{k}", "info", "Network", f"Firewall opening {ports} unused for 30 days",
+                                    f"{rule.get('comment') or 'No comment'}. Nothing listened there; the rule can probably go."))
+    save_json(state_path, seen)
+    return findings
+
+
+PERSIST_FILES = ["~/.ssh/authorized_keys", "~/.bashrc", "~/.bash_profile", "~/.profile", "~/.zshrc",
+                 "~/.config/fish/config.fish", "/etc/ld.so.preload", "/etc/environment"]
+PERSIST_DIRS = ["~/.config/omarchy/hooks", "~/.config/systemd/user", "~/.config/autostart",
+                "~/.config/uwsm", "/etc/pacman.d/hooks", "/etc/systemd/system", "/etc/cron.d",
+                "/etc/profile.d"]  # sudoers is root-only: see the inventory "persist" merge below
+PACKAGED = ("/usr/lib/", "/usr/share/", "/usr/bin/")
+
+
+def persistence_state():
+    """Every way something can make itself run again: enabled units, startup files and their
+    contents, cron, and scripts in ~/.local/bin that hide a system command."""
+    entries = {}
+
+    def add_file(p, kind="file"):
+        p = Path(p)
+        try:
+            real = os.path.realpath(p)
+            if p.is_symlink() and (real.startswith(PACKAGED) or not os.path.isfile(real)):
+                # Also links to /dev/null (masked units) and dangling links: the target is the state.
+                # A link to a packaged file (enabled system units): its target, not the contents,
+                # or every package update would look like a change.
+                entries[f"{kind}:{tilde(p)}"] = "->" + os.readlink(p)
+            elif p.is_file():
+                # Anything else, links included (to /opt, /var/tmp, the home folder): the contents,
+                # so a change to the target shows up.
+                digest = hashlib.sha256(Path(real).read_bytes()).hexdigest()[:16]
+                entries[f"{kind}:{tilde(p)}"] = ("->" + os.readlink(p) + " " if p.is_symlink() else "") + digest
+        except OSError:
+            pass
+
+    for f in PERSIST_FILES:
+        add_file(expand(f))
+    for d in PERSIST_DIRS:
+        d = expand(d)
+        try:
+            for p in sorted(d.rglob("*")) if d.is_dir() else []:
+                add_file(p)
+        except OSError:
+            pass
+    for scope in ("--system", "--user"):
+        for line in run(["systemctl", scope, "list-unit-files", "--state=enabled", "--no-legend", "--plain"]).splitlines():
+            if line.split():
+                entries[f"enabled:{scope[2:]}:{line.split()[0]}"] = "on"
+    # Root-only files (sudo rules), hashed by the root part. None = not known this run.
+    persist = load_json(ROOT_DIR / "inventory.json", {}).get("persist")
+    entries["__root_persist__"] = None if persist is None else True
+    for path, digest in (persist or {}).items():
+        entries[f"file:{path}"] = digest
+    crontab = run(["crontab", "-l"]).strip()
+    if crontab:
+        entries["cron:user-crontab"] = hashlib.sha256(crontab.encode()).hexdigest()[:16]
+    local_bin = expand("~/.local/bin")
+    if local_bin.is_dir():
+        for p in local_bin.iterdir():
+            if (Path("/usr/bin") / p.name).exists() and os.access(p, os.X_OK):
+                add_file(p, "shadow")
+    return entries
+
+
+# Where a new top-level thing in $HOME usually belongs (the XDG base directory layout).
+HOME_HINT = "Settings go in ~/.config, data in ~/.local/share, caches in ~/.cache, logs in ~/.local/state."
+
+
+def check_home():
+    """New files or folders straight in the home folder: usually a tool ignoring XDG. The
+    first run only remembers what is there; × hides one for good."""
+    path = STATE / "home-seen.json"
+    names = sorted(p.name for p in HOME.iterdir())
+    seen = load_json(path, None)
+    if seen is None:
+        save_json(path, names)
+        return []
+    known = set(seen)
+    new = [n for n in names if n not in known]
+    save_json(path, sorted(known | set(names)))  # new ones stay listed (home-new.json) until removed or hidden
+    pending = load_json(STATE / "home-new.json", {})
+    for n in new:
+        pending[n] = time.time()
+    pending = {n: t for n, t in pending.items() if (HOME / n).exists() or (HOME / n).is_symlink()}
+    save_json(STATE / "home-new.json", pending)
+    return [finding(f"home:{n}", "info", "Housekeeping", f"New in your home folder: ~/{n}",
+                    f"Something made ~/{n}. {HOME_HINT} If the tool has a setting for its folder, move it; "
+                    "if not, dismiss this.", ref=n) for n in sorted(pending)]
+
+
+def check_persistence():
+    findings = []
+    base_path = STATE / "baseline.json"
+    current = persistence_state()
+    base = load_json(base_path, None)
+    root_known = current.pop("__root_persist__", None)
+    if base is None:
+        save_json(base_path, current)
+        return findings
+    root_keys = lambda d: {k for k in d if k.startswith(("file:/etc/sudoers",))}
+    if root_known is None:
+        # The root part hasn't reported (not installed yet, or failed): keep what we knew,
+        # rather than calling every sudo rule removed.
+        current.update({k: base[k] for k in root_keys(base)})
+    elif not root_keys(base):
+        # First time the sudo rules are visible: remember them quietly, not as "New".
+        base.update({k: current[k] for k in root_keys(current)})
+        save_json(base_path, base)
+    for key in sorted(set(current) | set(base)):
+        old, new = base.get(key), current.get(key)
+        if old == new:
+            continue
+        kind, _, name = key.partition(":")
+        what = {"enabled": "Set to start on its own", "shadow": "Hides the system command of the same name",
+                "cron": "Scheduled task"}.get(kind, "Startup file")
+        state = "new" if old is None else ("removed" if new is None else "changed")
+        title = {"new": f"New: {short(name)}", "changed": f"Changed: {short(name)}", "removed": f"Removed: {short(name)}"}[state]
+        level = "info" if state == "removed" else "warn"
+        findings.append(finding(f"persist:{key}:{new}", level, "Autostart", title,
+                                f"{what}: {name}. If you or an agent did this on purpose, accept it.",
+                                [{"kind": "accept-baseline", "entry": key, "value": new, "label": "Accept"}]))
+    return findings
+
+
+def check_hourly(cfg, errors):
+    now = time.time()
+    findings = []
+
+    sizes = {}
+    for d in cfg["growth_dirs"]:
+        sizes.update(guarded(f"du {d}", errors, du_children, d) or {})
+    hist = [h for h in load_json(STATE / "sizes.json", []) if now - h["t"] < 26 * 3600]
+    old = min(hist, key=lambda h: abs(now - h["t"] - DAY)) if hist else None
+    roots = {str(expand(d)) for d in cfg["growth_dirs"]}
+    if old and now - old["t"] > 3 * 3600:
+        span = (now - old["t"]) / 3600
+        for p, size in sizes.items():
+            grew = size - old["sizes"].get(p, size)
+            if p not in roots and grew >= cfg["growth_gb_24h"] * GB:
+                findings.append(finding(f"grow:{p}", "warn", "Disk", f"{short(p)} grew {human(grew)}",
+                                        f"{tilde(p)}: in {span:.0f} hours, now {human(size)}. Something keeps writing here.",
+                                        cache_actions(p, size, cfg), resource="disk"))
+    hist.append({"t": now, "sizes": sizes})
+    save_json(STATE / "sizes.json", hist)
+    for p, size in sizes.items():
+        if p.startswith(str(expand("~/.local/state")) + "/") and size >= cfg["big_state_gb"] * GB:
+            findings.append(finding(f"bigstate:{p}", "info", "Disk", f"{short(p)} keeps {human(size)}",
+                                    f"{tilde(p)}. Folders like this are usually small; check what put this much here."))
+    cache = {p: s for p, s in sizes.items() if p.startswith(str(CACHE_HOME) + "/")}
+
+    def journal():
+        out = run(["journalctl", "--since=-1h", "-q", "-o", "json", "--no-pager",
+                   "--output-fields=_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,SYSLOG_IDENTIFIER"], 120)
+        counts, hows = {}, {}
+        for line in out.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("_SYSTEMD_USER_UNIT"):
+                k, how = d["_SYSTEMD_USER_UNIT"], "--user -u"
+            elif d.get("_SYSTEMD_UNIT"):
+                k, how = d["_SYSTEMD_UNIT"], "-u"
+            else:
+                k, how = d.get("SYSLOG_IDENTIFIER") or "?", "-t"
+            k = str(k[0] if isinstance(k, list) and k else k)
+            counts[k] = counts.get(k, 0) + 1
+            hows[k] = how
+        return [finding(f"spam:{k}", "warn", "Logs", f"{pretty_unit(k)} writes {n} log lines an hour",
+                        f"About {n / 3600:.1f} a second, which pushes older logs out. Details: journalctl --since=-10min {hows[k]} {shlex.quote(k)}")
+                for k, n in counts.items() if n >= cfg["journal_lines_per_hour"]]
+    findings += guarded("journal", errors, journal) or []
+    findings += guarded("ports", errors, check_ports, cfg) or []
+    findings += guarded("autostart", errors, check_persistence) or []
+    findings += guarded("home folder", errors, check_home) or []
+
+    reclaim_extra = {"pkg_cache": pkg_prunable(),
+                     "orphans": len(run(["pacman", "-Qdtq"]).split()),
+                     "flatpak_unused": flatpak_unused()}
+    return {"findings": findings, "cache": cache, "reclaim_extra": reclaim_extra}
+
+
+def flatpak_unused():
+    """True when a base runtime (…Platform / …Sdk) is installed that no installed app uses.
+    Read-only: `flatpak uninstall --unused` has no dry run, and a check must never uninstall.
+    Extensions (GL, codecs) are left out on purpose: they belong to a runtime, so this can
+    miss some unused space but never calls something in use unused."""
+    if not shutil.which("flatpak"):
+        return False
+    used = set()
+    # Pinned runtimes (installed on purpose) are never removed by `uninstall --unused`.
+    pinned = [line.strip() for line in run(["flatpak", "pin", "--user"]).splitlines() if line.strip()]
+    for line in run(["flatpak", "list", "--user", "--app", "--columns=runtime"]).splitlines():
+        parts = line.strip().split("/")
+        if len(parts) == 3:
+            used.add((parts[0], parts[2]))
+            used.add((parts[0].rsplit(".", 1)[0] + ".Sdk", parts[2]))  # its Sdk counts as used too
+    for line in run(["flatpak", "list", "--user", "--runtime", "--columns=application,branch"]).splitlines():
+        cols = line.split()
+        if len(cols) == 2 and cols[0].endswith((".Platform", ".Sdk")) and (cols[0], cols[1]) not in used \
+                and not any(f"/{cols[0]}/" in p and p.endswith("/" + cols[1]) for p in pinned):
+            return True
+    return False
+
+
+def pkg_prunable():
+    """What a prune would really free: versions beyond the newest two (what Omarchy keeps
+    for offline downgrades) plus packages no longer installed. The whole cache size is the
+    wrong number: most of it is one copy of each installed package, which a prune keeps."""
+    total = 0
+    for args in (["-dk2"], ["-duk0"]):
+        out = run(["paccache", *args])
+        m = re.search(r"disk space saved: ([\d.]+) (B|KiB|MiB|GiB|TiB)", out)
+        if m:
+            total += float(m.group(1)) * 1024 ** ["B", "KiB", "MiB", "GiB", "TiB"].index(m.group(2))
+    return int(total)
+
+
+def cache_actions(path, size, cfg):
+    p = Path(path)
+    if p.parent == CACHE_HOME and size >= cfg["cache_dir_offer_mb"] * MB:
+        return [{"kind": "clear-cache", "name": p.name, "label": "Clear this cache"}]
+    return []
+
+
+def du_size(path):
+    out = run(["du", "-sb", path], 120).split()
+    return int(out[0]) if out and out[0].isdigit() else 0
+
+
+# ---------------------------------------------------------------- daily
+
+def downloads_dir():
+    d = run(["xdg-user-dir", "DOWNLOAD"]).strip()
+    return Path(d) if d and d != str(HOME) else HOME / "Downloads"
+
+
+def find_files(cfg, tests, top=None):
+    """NUL-separated find (over $HOME by default) without the excluded folders; yields (bytes on disk, path)."""
+    top = Path(top or HOME)
+    if not top.is_dir():
+        return
+    cmd = ["nice", "-n", "19", "ionice", "-c", "3", "find", str(top), "-xdev"]
+    for ex in cfg["bigfile_exclude"]:
+        cmd += ["-path", str(expand(ex)), "-prune", "-o"]
+    cmd += ["-type", "f"] + tests + ["-printf", "%b\t%i\t%p\\0"]
+    seen = set()
+    for rec in run_bytes(cmd, 600).split(b"\0"):
+        parts = rec.decode(errors="replace").split("\t", 2)
+        if len(parts) != 3 or not parts[0].isdigit() or parts[1] in seen:
+            continue
+        seen.add(parts[1])
+        yield int(parts[0]) * 512, parts[2]
+
+
+def pkg_binaries():
+    """Map package -> program names it installs (/usr/bin and its .desktop Exec)."""
+    explicit = set(run(["pacman", "-Qeq"]).split())
+    bins = {}
+    for line in run(["pacman", "-Ql"] + sorted(explicit), 120).splitlines():
+        pkg, _, path = line.partition(" ")
+        if path.startswith("/usr/bin/") and not path.endswith("/"):
+            bins.setdefault(pkg, set()).add(os.path.basename(path))
+        elif path.endswith(".desktop") and "/applications/" in path:
+            m = re.search(r"^Exec=(?:env\s+(?:\S+=\S+\s+)*)?(\S+)", read(path), re.M)
+            if m:
+                bins.setdefault(pkg, set()).add(os.path.basename(m.group(1)))
+    return explicit, bins
+
+
+def omarchy_base():
+    base = set()
+    for f in Path("/usr/share/omarchy/install").glob("*.packages"):
+        base.update(re.sub(r"#.*", "", read(f)).split())
+    return base
+
+
+def check_usage(cfg):
+    """Tiers of unused programs, only once 30 days are tracked; earlier lists would be wrong."""
+    usage = load_json(ROOT_DIR / "usage.json", {})
+    if not usage.get("since"):
+        return {}
+    now = time.time()
+    tracked = (now - usage["since"]) / DAY
+    result = {"tracked_days": round(tracked, 1), "since": usage["since"]}
+    if tracked < 30:
+        return result
+    seen = dict(usage.get("seen", {}))
+    for n, t in load_json(STATE / "seen.json", {}).items():
+        seen[n] = max(seen.get(n, 0), t)
+
+    def last(names):
+        # The kernel keeps 15 characters of a name; match those too.
+        return max((max(seen.get(n, 0), seen.get(n[:15], 0) if len(n) > 15 else 0) for n in names), default=0)
+
+    explicit, bins = pkg_binaries()
+    keep = omarchy_base()
+    for app in run(["flatpak", "list", "--app", "--columns=application"]).split():
+        bins[f"flatpak:{app}"] = {f"flatpak:{app}", app.split(".")[-1].lower()}
+    for line in run(["snap", "list"]).splitlines()[1:]:
+        if line.split():
+            n = line.split()[0]
+            bins.setdefault(f"snap:{n}", set()).update({f"snap:{n}", n})
+    local_bin = expand("~/.local/bin")
+    if local_bin.is_dir():
+        for f in local_bin.iterdir():
+            if f.is_file() and os.access(f, os.X_OK):
+                bins[f"script:{f.name}"] = {f.name}
+    tiers = {}
+    for pkg, names in bins.items():
+        if pkg in keep:
+            continue
+        t = last(names)
+        idle = (now - t) / DAY if t else None
+        tier = "never" if idle is None else "90" if idle >= 90 else "60" if idle >= 60 else "30" if idle >= 30 else None
+        if tier:
+            tiers.setdefault(tier, []).append(pkg)
+    result.update({k: sorted(v) for k, v in tiers.items()})
+    return result
+
+
+def check_daily(cfg, errors):
+    now = time.time()
+    findings, partial = [], []
+
+    def audit():
+        if not shutil.which("arch-audit"):
+            return []  # optional: without it there is simply no security-fix check
+        out = run(["arch-audit", "--json"], 120)
+        if not out.strip():
+            return [finding("audit:failed", "info", "Security", "Security check couldn't run",
+                            "arch-audit gave no answer (offline, or not installed).")]
+        waiting = load_json(STATE / "audit.json", {})
+        fixable = sorted({p for a in json.loads(out) if a.get("fixed") for p in a["packages"]})
+        waiting = {p: waiting.get(p, now) for p in fixable}
+        save_json(STATE / "audit.json", waiting)
+        late = [p for p in fixable if now - waiting[p] >= cfg["audit_wait_days"] * DAY]
+        if not late:
+            return []
+        return [finding("audit:fixable", "warn", "Security", f"Security fix waiting: {', '.join(late[:3])}",
+                        f"{len(late)} packages have had a fix for {cfg['audit_wait_days']}+ days. Update to get it.",
+                        [{"kind": "terminal", "cmd": "update", "label": "Update now"}])]
+    findings += guarded("arch-audit", errors, audit) or []
+
+    def big_files():
+        out = []
+        for size, p in find_files(cfg, ["-size", f"+{int(cfg['big_file_gb'] * 1024)}M", "-mtime", "-1"]):
+            if size >= cfg["big_file_gb"] * GB:
+                out.append(finding(f"bigfile:{p}", "info", "Disk", f"{short(p)} · {human(size)}",
+                                   f"New in the last day: {tilde(p)}", ref=p))
+        return out[:30]
+    findings += guarded("big files", errors, big_files) or []
+
+    def partials():
+        tests = ["(", "-name", "*.tmp", "-o", "-name", "*.part", "-o", "-name", "*.partial", "-o",
+                 "-name", "*.crdownload", "-o", "-name", "*.download", ")",
+                 "-size", f"+{cfg['partial_file_mb']}M", "-mtime", "+0"]
+        # Only the downloads folder: elsewhere (~/.local/share, synced folders) a *.tmp or
+        # *.part file can be live app data.
+        return [{"what": f"Unfinished download: {Path(p).name}", "path": p, "size": size}
+                for size, p in find_files(cfg, tests, downloads_dir())][:20]
+    partial = guarded("partial files", errors, partials) or []
+
+    share = guarded("share", errors, du_children, "~/.local/share", cfg["share_exclude"]) or {}
+
+    def drag():
+        """Background services that never spike but add up: CPU-hours yesterday."""
+        cpu_day = load_json(STATE / "samples.json", {}).get("cpu_day", {})
+        yesterday = time.strftime("%Y-%m-%d", time.localtime(now - DAY))
+        out = []
+        for label, secs in sorted(cpu_day.get(yesterday, {}).items(), key=lambda kv: -kv[1])[:10]:
+            if label == "Hyprland" or critical(label) or label in cfg["quiet_apps"]:
+                continue  # the desktop itself is always busy; no button, no use warning daily
+            if secs >= cfg["drag_cpu_hours"] * 3600:
+                out.append(finding(f"drag:{label}", "warn", "Load", f"{label} used {secs / 3600:.1f} CPU-hours yesterday",
+                                   "Never a spike, but it adds up: about "
+                                   f"{secs / DAY * 100:.0f}% of a core all day. Worth checking what it does.",
+                                   resource="cpu"))
+        usage = load_json(ROOT_DIR / "usage.json", {})
+        for name, n in sorted(usage.get("counts", {}).get(yesterday, {}).items(), key=lambda kv: -kv[1])[:10]:
+            if name in GENERIC_TOOLS:
+                continue  # "bash ran 25 000 times" can't be acted on; sleep stays, it marks polling loops
+            if n >= cfg["exec_per_day"]:
+                out.append(finding(f"execs:{name}", "warn", "Load", f"{name} was started {n:,} times yesterday",
+                                   "Something runs it in a tight loop (polling). Find the script that calls it.",
+                                   resource="cpu"))
+        return out
+    findings += guarded("slow drag", errors, drag) or []
+
+    usage = guarded("usage", errors, check_usage, cfg) or {}
+    return {"findings": findings, "share": share, "usage": usage, "partial": partial}
+
+
+# ---------------------------------------------------------------- report
+
+def clean_list(cfg, h, d, scan):
+    """Everything that can be cleaned, each with a size and a way to clean it. Only what
+    still exists is listed, so a cleaned item is gone at once. `pick` is whether it starts
+    ticked: caches and old package versions yes, anything that holds data of yours no."""
+    out = []
+    extra = h.get("reclaim_extra", {})
+    if extra.get("pkg_cache", 0) > 300 * MB:
+        out.append({"key": "pkg", "what": "Old package versions", "size": extra["pkg_cache"], "sudo": True, "pick": True})
+    for p, size in sorted(h.get("cache", {}).items(), key=lambda kv: -kv[1])[:6]:
+        if size >= cfg["cache_dir_offer_mb"] * MB and os.path.isdir(p):
+            out.append({"key": f"cache:{Path(p).name}", "what": f"{Path(p).name} cache", "size": size, "sudo": False, "pick": True})
+    for x in d.get("partial", []):
+        if os.path.isfile(x["path"]):
+            out.append({"key": f"partial:{x['path']}", "what": x["what"], "detail": tilde(x["path"]), "size": x["size"],
+                        "sudo": False, "pick": False})
+    if extra.get("flatpak_unused"):
+        out.append({"key": "flatpak", "what": "Unused flatpak runtimes", "size": 0, "sudo": False, "pick": True})
+    if extra.get("orphans"):
+        out.append({"key": "orphans", "what": f"{extra['orphans']} packages nothing needs",
+                    "detail": "pacman lists them and asks before removing", "size": 0, "sudo": True, "pick": False})
+    # Report only (pick None: no tick box, × dismisses). "No package owns it" can't prove the
+    # data is unused: mariadb keeps /var/lib/mysql, which no package owns. Deleting is for
+    # the user to do by hand after looking.
+    for o in scan.get("orphan_dirs", []):
+        if os.path.isdir(o["path"]):
+            out.append({"key": f"dir:{o['path']}", "what": f"{o['name']}: maybe left by a removed app",
+                        "detail": f"Check what uses it first. To delete: sudo rm -rf {o['path']}",
+                        "size": o["size"], "sudo": True, "pick": None})
+    ignore = set(cfg["ignore"])
+    return [x for x in out if x["key"] not in ignore]
+
+
+def build_report(cfg):
+    sections = {s: load_json(STATE / f"section-{s}.json", {}) for s in PERIODS}
+    findings = []
+    for s in sections.values():
+        findings += s.get("findings", [])
+    up = uptime()
+    for name, data in sections.items():
+        for err in data.get("errors", []):
+            findings.append(finding(f"error:{name}:{err.split(':', 1)[0]}", "warn", "Housekeeping",
+                                    f"Part of the {name} check failed", err[:200]))
+        age = time.time() - (data.get("t") or 0)
+        if age > 3 * PERIODS[name] and up > 3 * PERIODS[name] + 1800:
+            findings.append(finding(f"stale:{name}", "warn", "Housekeeping", f"The {name} check stopped running",
+                                    f"Last run {dur(age)} ago. Details: journalctl --user -u omarchy-housekeeping-{name}"))
+    if CONFIG_ERROR:
+        findings.append(finding("error:config", "warn", "Housekeeping", "Settings file can't be read",
+                                f"{tilde(CONFIG / 'config.json')}: {CONFIG_ERROR[0]}. Using defaults; Ignore is paused until it is fixed."))
+
+    scan = load_json(ROOT_DIR / "inventory.json", {})
+    known = load_json(STATE / "known.json", {})
+    for path in scan.get("unowned", [])[:50]:
+        stamp = file_stamp(path)
+        if stamp and known.get(path) == stamp:
+            continue  # accepted, and unchanged since
+        local = path.startswith("/usr/local/")
+        # Not hideable (same-user malware would hide itself), but it can be accepted: that
+        # remembers this exact file, so a replaced or changed file shows up again.
+        findings.append(finding(f"unowned:{path}", "info" if local else "warn", "Security",
+                                f"{'Hand-installed' if local else 'Unknown program'}: {os.path.basename(path)}",
+                                f"{path}. Not from any package. Fine if you or an agent put it there." if local
+                                else f"{path}. In a folder only pacman should write to, but no package installed it. Find out who put it there.",
+                                [{"kind": "accept-known", "path": path, "value": stamp, "label": "It's mine"}] if stamp else None))
+
+    live = Path("/usr/local/bin/omarchy-housekeeping-root")
+    root_copy = expand(cfg["root_copy"]) if cfg["root_copy"] else None
+    if root_copy and root_copy.exists() and (not live.exists() or root_copy.read_bytes() != live.read_bytes()):
+        findings.append(finding("root-script", "warn", "Housekeeping", "The root part differs from its copy",
+                                f"Review the difference first: diff -u {live} {tilde(root_copy)}. Install the copy only if you made that change yourself."))
+
+    ignore = set(cfg["ignore"])
+    snooze = load_json(STATE / "snooze.json", {})
+    pct_now = sections["quick"].get("disk", {}).get("pct", 0)
+    if "disk:root:warn" in snooze and pct_now < cfg["disk_warn_pct"]:
+        snooze.pop("disk:root:warn")  # back under the line: the next warning starts fresh
+        save_json(STATE / "snooze.json", snooze)
+    snoozed = {k for k, v in snooze.items() if pct_now < v + 3}
+    shown = [f for f in findings if not (f["ignorable"] and (f["key"] in ignore or f["key"] in snoozed))]
+    hidden_titles = load_json(STATE / "ignored.json", {})
+    hidden = [{"key": k, "title": hidden_titles.get(k, k)} for k in cfg["ignore"]]
+    hidden += [{"key": k, "title": f"Disk warning, until {snooze[k] + 3:.0f}% full"} for k in snoozed]
+    last_clean = load_json(STATE / "last_clean.json", None)
+    shown.sort(key=lambda f: -LEVELS[f["level"]])
+    level = max((f["level"] for f in shown), key=lambda l: LEVELS[l], default="info")
+    level = "ok" if level == "info" else level
+    rings = {}
+    for f in shown:
+        r = f.get("resource")
+        if r and f["level"] != "info" and LEVELS[f["level"]] > LEVELS.get(rings.get(r), -1):
+            rings[r] = f["level"]
+
+    q, h, d = sections["quick"], sections["hourly"], sections["daily"]
+    reclaim = clean_list(cfg, h, d, scan)
+
+    report = {
+        "generated": time.time(), "level": level, "findings": shown, "hidden": hidden, "rings": rings,
+        "top_cpu": q.get("top_cpu", []), "top_ram": q.get("top_ram", []),
+        "pressure": q.get("pressure", {}), "memory": q.get("memory", {}), "disk": q.get("disk", {}),
+        "cpu_pct": q.get("cpu_pct"), "reclaim": reclaim,
+        "reclaim_total": sum(x["size"] for x in reclaim if x["pick"] is not None),
+        "last_clean": last_clean if last_clean and time.time() - last_clean.get("t", 0) < 900 else None,
+        "share": {tilde(p): v for p, v in d.get("share", {}).items()},
+        "usage": d.get("usage", {}),
+        "times": {s: sections[s].get("t") for s in sections},
+    }
+    save_json(STATE / "report.json", report)
+    (STATE / ".report.txt.tmp").write_text(render_text(report))
+    os.replace(STATE / ".report.txt.tmp", STATE / "report.txt")
+    notify(report, cfg)
+    return report
+
+
+def render_text(r):
+    lines = [f"Housekeeping report, {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['generated']))}: {r['level'].upper()}", ""]
+    for f in r["findings"]:
+        lines.append(f"[{f['level']:5}] {f['section']}: {f['title']}")
+        if f["detail"]:
+            lines.append(f"        {f['detail']}")
+    if not r["findings"]:
+        lines.append("Nothing to report.")
+    lines += ["", "Busiest (last 10 min):"]
+    lines += [f"  {t['cpu']:6.1f}%  {t['name']}" for t in r["top_cpu"]]
+    lines += ["", "Most RAM:"]
+    lines += [f"  {human(t['anon']):>9}  {t['name']}" for t in r["top_ram"]]
+    if r["reclaim"]:
+        lines += ["", "Space you could get back:"]
+        lines += [f"  {human(x['size']) if x['size'] else '':>9}  {x['what']}" + (f"  ({x['detail']})" if x.get("detail") else "")
+                  for x in r["reclaim"]]
+    if r.get("share"):
+        lines += ["", "Biggest app data in ~/.local/share (look before deleting anything here):"]
+        lines += [f"  {human(v):>9}  {k}" for k, v in sorted(r["share"].items(), key=lambda kv: -kv[1])[:8]]
+    if r["hidden"]:
+        lines += ["", "Hidden (omarchy-housekeeping unignore KEY):"] + [f"  {x['key']}" for x in r["hidden"]]
+    u = r.get("usage") or {}
+    if u.get("tracked_days") is not None:
+        lines += ["", f"Program usage, tracked for {u['tracked_days']} days:"]
+        if u["tracked_days"] < 30:
+            lines.append("  Lists come after 30 days of tracking.")
+        for tier, label in (("never", "never used"), ("90", "not used for 90+ days"),
+                            ("60", "not used for 60+ days"), ("30", "not used for 30+ days")):
+            if u.get(tier):
+                lines.append(f"  {label}: {', '.join(u[tier])}")
+    return "\n".join(lines) + "\n"
+
+
+def notify(report, cfg):
+    """Alerts at once; warnings only after they have lasted a while; each at most once a day."""
+    path = STATE / "notified.json"
+    state = load_json(path, {})
+    if not isinstance(state, dict):
+        state = {}
+    now = time.time()
+    due = []
+    current = {f["key"]: f for f in report["findings"] if f["level"] in ("warn", "alert")}
+    for key, f in current.items():
+        e = state.setdefault(key, {"first": now, "sent": 0})
+        e["last"] = now
+        wait = 0 if f["level"] == "alert" else cfg["notify_warn_after_min"] * 60
+        if now - e["first"] >= wait and now - e["sent"] >= DAY:
+            due.append(f)
+            e["sent"] = now
+    for key in list(state):
+        if key not in current:
+            if now - state[key].get("last", 0) > DAY:
+                del state[key]
+            elif now - state[key].get("last", 0) > 1800:
+                state[key]["first"] = now  # gone for a while: a return counts as new again
+    save_json(path, state)
+    if not due or not shutil.which("notify-send") or os.environ.get("HOUSEKEEPING_QUIET"):
+        return
+    urgent = any(f["level"] == "alert" for f in due)
+    esc = lambda s: re.sub(r"[<>&]", "", s)
+    body = "\n".join(f"• {esc(f['title'])}" for f in due[:5])
+    if len(due) > 5:
+        body += f"\n…and {len(due) - 5} more"
+    subprocess.Popen(["notify-send", "-a", "Housekeeping", "-u", "critical" if urgent else "normal",
+                      "Housekeeping", body + "\nClick the broom in the bar for details."],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------- actions
+
+TERMINAL_CMDS = {
+    "update": "omarchy update",
+    "pkg-prune": "sudo paccache -rk2 && sudo paccache -ruk0",
+    "orphans": "omarchy update orphan pkgs",
+}
+
+
+def safe_cache_dir(name):
+    """The folder to clear, only if it is a real folder directly inside ~/.cache (never a link out of it)."""
+    name = str(name)
+    if not name or "/" in name or name in (".", "..") or "\0" in name:
+        return None
+    target = CACHE_HOME / name
+    if target.is_symlink() or not target.is_dir() or target.resolve().parent != CACHE_HOME.resolve():
+        return None
+    return target
+
+
+def kill(pid, start):
+    """SIGTERM through a pidfd, so the signal can only reach the process we checked."""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        sys.exit("that process has already gone")
+    try:
+        info = proc_info(pid)
+        if not info or info["start"] != start or info["uid"] != UID:
+            sys.exit("that process has already gone")
+        if critical("", info["comm"]):
+            sys.exit("refusing: part of the desktop session")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        for _ in range(50):
+            time.sleep(0.1)
+            if not os.path.exists(f"/proc/{pid}"):
+                return
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def act(fid, index):
+    """Look the finding up by its id (positions change on every rebuild), check it again, act."""
+    report = load_json(STATE / "report.json", {})
+    f = next((x for x in report.get("findings", []) if x.get("id") == fid), None)
+    if not f or not 0 <= index < len(f["actions"]):
+        sys.exit("that finding is gone; the report has changed")
+    action = f["actions"][index]
+    kind = action["kind"]
+
+    if kind == "kill":
+        kill(int(action["pid"]), action["start"])
+    elif kind == "stop-unit":
+        unit = action["unit"]
+        if not re.match(r"^[\w@.:\\-]+\.service$", unit) or unit.startswith("-") or critical(unit):
+            sys.exit("refusing that unit")
+        try:
+            r = subprocess.run(["systemctl", "--user", "stop", "--", unit], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"{unit} did not stop within 2 minutes")
+        if r.returncode != 0:
+            sys.exit((r.stderr.strip() or f"could not stop {unit}")[:160])
+    elif kind == "clear-cache":
+        name = str(action["name"])
+        target = safe_cache_dir(name)
+        if not target:
+            if "/" not in name and not (CACHE_HOME / name).exists() and not (CACHE_HOME / name).is_symlink():
+                forget_cache(name)  # already gone (cleared by hand or a second click): just drop it
+                return
+            sys.exit("refusing: not a folder directly inside ~/.cache")
+        shutil.rmtree(target, ignore_errors=True)
+        forget_cache(name)
+    elif kind == "terminal":
+        cmd = TERMINAL_CMDS.get(action["cmd"])
+        if not cmd:
+            sys.exit("unknown command")
+        # Our own files are private (umask 077); an update run from here must not inherit that,
+        # or files it writes under /etc with sudo would come out root-only.
+        # Recheck when the command ends, so what it cleaned leaves the list right away.
+        cmd = f"{cmd}; code=$?; systemctl --user start --no-block omarchy-housekeeping-hourly.service; (exit $code)"
+        subprocess.Popen(["omarchy-launch-floating-terminal-with-presentation", cmd], umask=0o022,
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    elif kind == "accept-baseline":
+        with locked():
+            base = load_json(STATE / "baseline.json", {})
+            if action["value"] is None:
+                base.pop(action["entry"], None)
+            else:
+                base[action["entry"]] = action["value"]
+            save_json(STATE / "baseline.json", base)
+    elif kind == "accept-known":
+        path = str(action["path"])
+        if file_stamp(path) != action["value"]:
+            sys.exit("the file changed since the check; look at it again")
+        with locked():
+            known = load_json(STATE / "known.json", {})
+            known[path] = action["value"]
+            save_json(STATE / "known.json", known)
+            build_report(config())
+        return
+    elif kind == "open":
+        return  # handled by the widget (opens a row)
+    else:
+        sys.exit("unknown action")
+    if f:
+        remove_finding(f["id"])
+
+
+def file_stamp(path):
+    try:
+        st = os.stat(path)
+        return f"{st.st_size}:{int(st.st_mtime)}:{st.st_ino}"
+    except OSError:
+        return None
+
+
+def forget_cache(name):
+    """A cleared cache leaves the Free up list at once, not at the next hourly check."""
+    with locked():
+        path = STATE / "section-hourly.json"
+        data = load_json(path, None)
+        if data:
+            gone = str(CACHE_HOME / name)
+            data["cache"] = {p: v for p, v in data.get("cache", {}).items() if p != gone}
+            data["findings"] = [x for x in data.get("findings", []) if gone not in str(x.get("ref") or "")
+                                and gone not in x.get("key", "")]
+            save_json(path, data)
+        build_report(config())
+
+
+def clean(keys):
+    """Clean the ticked items. Ones that need no password happen here; the rest go to one
+    terminal (sudo asks once), which then calls `clean-done` to record what was freed."""
+    items = {x["key"]: x for x in current_clean_list()}
+    picked = [k for k in keys if k in items and items[k]["pick"] is not None]
+    sizes = [f"{k}={items[k]['size']}" for k in picked]
+    steps = []
+    for key in keys:
+        x = items.get(key)
+        if not x or x["pick"] is None:
+            continue  # already gone, or report-only
+        kind, _, arg = key.partition(":")
+        if kind == "cache":
+            target = safe_cache_dir(arg)
+            if target:
+                shutil.rmtree(target, ignore_errors=True)
+        elif kind == "partial":
+            p = Path(arg)
+            ok_dirs = (str(HOME) + "/", str(downloads_dir()) + "/")
+            if p.is_file() and not p.is_symlink() and str(p).startswith(ok_dirs):
+                p.unlink(missing_ok=True)
+        elif kind == "flatpak":
+            subprocess.run(["flatpak", "uninstall", "--user", "--unused", "-y", "--noninteractive"],
+                           capture_output=True, timeout=600)
+        elif kind == "pkg":
+            steps.append("sudo paccache -rk2 && sudo paccache -ruk0")
+        elif kind == "orphans":
+            steps.append("sudo pacman -Rns $(pacman -Qdtq)")
+    if not steps:
+        clean_done(sizes)
+        return
+    done = f"{shlex.quote(str(Path(__file__).resolve()))} clean-done " + " ".join(shlex.quote(x) for x in sizes)
+    script = "; ".join(steps) + f"; code=$?; {done}; (exit $code)"
+    subprocess.Popen(["omarchy-launch-floating-terminal-with-presentation", script], umask=0o022,
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def current_clean_list():
+    return clean_list(config(), load_json(STATE / "section-hourly.json", {}), load_json(STATE / "section-daily.json", {}),
+                      load_json(ROOT_DIR / "inventory.json", {}))
+
+
+def clean_done(sizes):
+    """Freed = the sizes of the picked items that are now gone. (Btrfs frees space lazily,
+    so a before/after look at free space reads near 0 right after deleting.)"""
+    if any(i.startswith(("pkg=", "orphans=", "flatpak=")) for i in sizes):
+        with locked():  # measure these again now, not at the next hourly check
+            path = STATE / "section-hourly.json"
+            h = load_json(path, {})
+            h.setdefault("reclaim_extra", {}).update({"pkg_cache": pkg_prunable(), "flatpak_unused": flatpak_unused(),
+                                                      "orphans": len(run(["pacman", "-Qdtq"]).split())})
+            save_json(path, h)
+    still = {x["key"] for x in current_clean_list()}
+    freed = 0
+    for item in sizes:
+        key, _, size = item.rpartition("=")
+        if key not in still and size.isdigit():
+            freed += int(size)
+    with locked():
+        save_json(STATE / "last_clean.json", {"freed": freed, "t": time.time()})
+    # Re-measure (package cache, orphans), so the list matches what is left.
+    subprocess.run(["systemctl", "--user", "start", "--no-block", "omarchy-housekeeping-quick.service",
+                    "omarchy-housekeeping-hourly.service"])
+    with locked():
+        build_report(config())
+
+
+def remove_finding(fid):
+    with locked():
+        for s in PERIODS:
+            path = STATE / f"section-{s}.json"
+            data = load_json(path, None)
+            if data and any(x.get("id") == fid for x in data.get("findings", [])):
+                data["findings"] = [x for x in data["findings"] if x.get("id") != fid]
+                save_json(path, data)
+        build_report(config())
+
+
+def set_ignore(key, on):
+    path = CONFIG / "config.json"
+    if path.exists():
+        try:
+            cfg = json.loads(path.read_text())
+        except ValueError:
+            sys.exit(f"{path} can't be read; fix it first so your settings aren't lost")
+    else:
+        cfg = {}
+    if on and key.startswith(NO_IGNORE):
+        sys.exit("this kind of finding can't be hidden")
+    if key == "disk:root:warn":  # snoozed until the disk is 3% fuller, never hidden for good
+        with locked():
+            snooze = load_json(STATE / "snooze.json", {})
+            if on:
+                snooze[key] = load_json(STATE / "section-quick.json", {}).get("disk", {}).get("pct", 0)
+            else:
+                snooze.pop(key, None)
+            save_json(STATE / "snooze.json", snooze)
+            build_report(config())
+        return
+    with locked():
+        cfg.setdefault("ignore", [])
+        titles = load_json(STATE / "ignored.json", {})
+        if on and key not in cfg["ignore"]:
+            cfg["ignore"].append(key)
+            report = load_json(STATE / "report.json", {})
+            titles[key] = next((f["title"] for f in report.get("findings", []) if f["key"] == key),
+                               next((x["what"] for x in report.get("reclaim", []) if x["key"] == key), key))
+        elif not on and key in cfg["ignore"]:
+            cfg["ignore"].remove(key)
+            titles.pop(key, None)
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        save_json(path, cfg)
+        save_json(STATE / "ignored.json", titles)
+        build_report(config())
+
+
+# ---------------------------------------------------------------- main
+
+CHECKS = {"quick": check_quick, "hourly": check_hourly, "daily": check_daily}
+
+
+def run_section(name, cfg):
+    errors = []
+    data = guarded(name, errors, CHECKS[name], cfg, errors) or {"findings": []}
+    data["errors"] = errors
+    data["t"] = time.time()
+    with locked():
+        save_json(STATE / f"section-{name}.json", data)
+
+
+def main(argv):
+    STATE.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    cmd = argv[1] if len(argv) > 1 else "text"
+    cfg = config()
+    if cmd in CHECKS or cmd == "all":
+        for name in (CHECKS if cmd == "all" else [cmd]):
+            run_section(name, cfg)
+        with locked():
+            build_report(cfg)
+    elif cmd == "report":
+        with locked():
+            build_report(cfg)
+    elif cmd == "act" and len(argv) >= 3:
+        act(argv[2], int(argv[3]) if len(argv) > 3 else 0)
+    elif cmd == "clean" and len(argv) >= 3:
+        clean(argv[2:])
+    elif cmd == "clean-done":
+        clean_done(argv[2:])
+    elif cmd in ("ignore", "unignore") and len(argv) >= 3:
+        set_ignore(argv[2], cmd == "ignore")
+    elif cmd == "text":
+        sys.stdout.write(read(STATE / "report.txt") or "No report yet: run `omarchy-housekeeping all`.\n")
+    elif cmd == "json":
+        sys.stdout.write(read(STATE / "report.json"))
+    else:
+        sys.stdout.write(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

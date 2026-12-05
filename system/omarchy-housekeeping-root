@@ -1,0 +1,226 @@
+#!/usr/bin/python3 -I
+"""omarchy-housekeeping-root: the parts of housekeeping that need root. Run by systemd only.
+
+  omarchy-housekeeping-root accounting    switch the kernel's process accounting on (at boot)
+  omarchy-housekeeping-root usage         fold the accounting log into usage.json, start a fresh log, copy UFW
+                                  rules, list unowned programs and folders left by removed apps
+
+Writes /var/lib/omarchy-housekeeping/{usage,inventory,ufw}.json, readable by root and wheel only.
+Never deletes anything it finds.
+"""
+
+import ctypes
+import grp
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LIB = Path("/var/lib/omarchy-housekeeping")
+ACCT_DIR = Path("/var/log/omarchy-housekeeping")
+PACCT = ACCT_DIR / "pacct"
+# struct acct_v3 from <linux/acct.h>: 64 bytes per finished process.
+RECORD = struct.Struct("<BBHIIIIIIf8H16s")
+ALLOWED_UNOWNED = {"/usr/local/bin/omarchy-housekeeping-root"}
+CAPS = {"seen": 6000, "counts_days": 3, "counts_top": 50}
+
+
+def save_json(path, data):
+    """Readable by root and the wheel group only: it lists programs and paths of every user."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    try:
+        os.chown(tmp, 0, grp.getgrnam("wheel").gr_gid)
+    except (KeyError, PermissionError):
+        pass
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, path)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def acct(path):
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.acct(str(path).encode() if path else None) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def accounting():
+    ACCT_DIR.mkdir(mode=0o700, exist_ok=True)
+    if not PACCT.exists():
+        PACCT.touch(mode=0o600)
+    acct(PACCT)
+
+
+def usage():
+    """Fold the log into {program: last seen} and per-day start counts, then start a new log."""
+    ACCT_DIR.mkdir(mode=0o700, exist_ok=True)
+    old = ACCT_DIR / "pacct.old"
+    if PACCT.exists() and not old.exists():
+        os.replace(PACCT, old)
+    PACCT.touch(mode=0o600)
+    acct(PACCT)
+
+    data = load_json(LIB / "usage.json", {})
+    data.setdefault("since", time.time())
+    seen = data.setdefault("seen", {})
+    counts = data.setdefault("counts", {})
+    records = 0
+    if old.exists():
+        with open(old, "rb") as f:
+            while chunk := f.read(RECORD.size):
+                if len(chunk) < RECORD.size:
+                    break
+                rec = RECORD.unpack(chunk)
+                if rec[1] & 0x0F != 3:
+                    continue
+                uid, btime = rec[4], rec[8]
+                comm = rec[18].split(b"\0", 1)[0].decode(errors="replace")
+                if (uid < 1000 and uid != 0) or not comm or not comm.isprintable():
+                    continue
+                if btime > seen.get(comm, 0):
+                    seen[comm] = btime
+                day = time.strftime("%Y-%m-%d", time.localtime(btime))
+                bucket = counts.setdefault(day, {})
+                bucket[comm] = bucket.get(comm, 0) + 1
+                records += 1
+    if len(seen) > CAPS["seen"]:
+        data["seen"] = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:CAPS["seen"]])
+    keep_days = sorted(counts)[-CAPS["counts_days"]:]
+    data["counts"] = {d: dict(sorted(counts[d].items(), key=lambda kv: -kv[1])[:CAPS["counts_top"]])
+                      for d in keep_days}
+    data["last_fold"] = time.time()
+    data["last_records"] = records
+    save_json(LIB / "usage.json", data)
+    old.unlink(missing_ok=True)  # only after the data is safely written
+
+    try:
+        save_json(LIB / "ufw.json", ufw_rules())
+    except Exception as e:
+        print(f"ufw rules: {e}", file=sys.stderr)
+    inventory()
+
+
+def inventory():
+    """Unowned programs and leftover /var/lib folders. Cheap (seconds), so it runs with the usage fold."""
+    found = {}
+    for key, fn in (("unowned", unowned_programs), ("orphan_dirs", orphan_dirs), ("persist", root_only_files)):
+        try:
+            found[key] = fn()
+        except Exception as e:
+            print(f"{key}: {e}", file=sys.stderr)
+    found["time"] = time.time()
+    save_json(LIB / "inventory.json", found)
+
+
+def ufw_rules():
+    """Numeric inbound port rules from `ufw status`, merged across IPv4/IPv6 and interfaces."""
+    out = subprocess.run(["ufw", "status"], capture_output=True, text=True, errors="replace").stdout
+    rules = {}
+    for line in out.splitlines():
+        m = re.match(r"^(\d+)(?::(\d+))?(?:/(tcp|udp))?(?=\s).*?\b(ALLOW|LIMIT)(?: IN)?\s(?:.*#\s*(.*))?", line)
+        if not m or re.search(r"\b(ALLOW|LIMIT) (OUT|FWD)\b", line):
+            continue
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        r = rules.setdefault((lo, hi), {"lo": lo, "hi": hi, "protos": [], "comment": (m.group(5) or "").strip()})
+        for proto in ([m.group(3)] if m.group(3) else ["tcp", "udp"]):
+            if proto not in r["protos"]:
+                r["protos"].append(proto)
+    return sorted(rules.values(), key=lambda r: r["lo"])
+
+
+def unowned_programs():
+    owned = set(subprocess.run(["pacman", "-Qlq"], capture_output=True, text=True).stdout.splitlines())
+    found = []
+    for d in ("/usr/bin", "/usr/local/bin", "/usr/local/sbin"):
+        for entry in sorted(Path(d).iterdir()) if Path(d).exists() else []:
+            p = str(entry)
+            if p in owned or p in ALLOWED_UNOWNED or entry.is_dir():
+                continue
+            if entry.is_symlink() and os.path.realpath(p) in owned:
+                continue
+            found.append(p)
+    return found[:200]
+
+
+ROOT_ONLY = ["/etc/sudoers", "/etc/sudoers.d"]
+
+
+def root_only_files():
+    """Hashes of startup files only root can read (sudo rules), for the user's startup-change
+    check, which can't read them itself."""
+    out = {}
+    for top in ROOT_ONLY:
+        top = Path(top)
+        paths = sorted(top.rglob("*")) if top.is_dir() else [top]
+        for p in paths:
+            try:
+                if p.is_file():  # follows links: sudo reads a linked file too
+                    digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                    out[str(p)] = (f"->{os.readlink(p)} " if p.is_symlink() else "") + digest
+                elif p.is_symlink():
+                    out[str(p)] = f"->{os.readlink(p)}"
+            except OSError:
+                pass
+    return out
+
+
+def orphan_dirs():
+    """Folders over 1 GB in /var/lib that no installed package owns (left by a removed app)."""
+    out = []
+    for d in sorted(Path("/var/lib").iterdir()):
+        if not d.is_dir() or d.is_symlink():
+            continue
+        if subprocess.run(["pacman", "-Qqo", str(d)], capture_output=True).returncode == 0:
+            continue
+        name = d.name
+        if subprocess.run(["pacman", "-Qq", name], capture_output=True).returncode == 0:
+            continue  # its package is installed, it just didn't ship the folder
+        try:
+            du = subprocess.run(["du", "-sxb", str(d)], capture_output=True, text=True, timeout=600).stdout.split()
+        except subprocess.TimeoutExpired:
+            print(f"orphan dirs: {d} took too long to measure, skipped", file=sys.stderr)
+            continue
+        size = int(du[0]) if du and du[0].isdigit() else 0
+        if size >= 1024 ** 3:
+            out.append({"name": name, "path": str(d), "size": size})
+    return out
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if os.geteuid() != 0:
+        sys.exit("run by systemd as root")
+    LIB.mkdir(mode=0o750, exist_ok=True)
+    try:
+        os.chown(LIB, 0, grp.getgrnam("wheel").gr_gid)
+        os.chmod(LIB, 0o750)
+    except (KeyError, PermissionError):
+        pass
+    if cmd == "accounting":
+        accounting()
+    elif cmd == "usage":
+        usage()
+    else:
+        sys.stdout.write(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

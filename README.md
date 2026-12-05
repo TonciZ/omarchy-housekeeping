@@ -1,0 +1,164 @@
+# Housekeeping
+
+<img src="preview.png" width="436" alt="Housekeeping: the panel with CPU, RAM and disk rings, a clean-up list with tick boxes and a Clean button">
+
+A broom in the Omarchy bar that watches for what silently slows your machine down,
+and cleans up on one click.
+
+It was made for a desktop where coding agents and many small scripts run on their own.
+Nothing should eat CPU, RAM, disk or the log unnoticed.
+
+- **Runaways.** Programs that use a lot of CPU or RAM for a while, or keep leaking memory.
+- **Leftovers.** Dev servers, headless browsers, watchers and loops still running hours
+  after the agent or terminal that started them is gone.
+- **Restart loops and failed services**, and zombie processes that don't go away.
+- **Slow drag.** Services that add up to hours of CPU a day, and scripts started
+  thousands of times a day (polling loops).
+- **Growth.** Folders in `~/.cache`, `~/.config`, `~/.local/state` and `/tmp` that grow
+  fast, and programs that write thousands of log lines an hour.
+- **Network.** New ports that the network can reach.
+- **Startup changes.** New autostart entries, systemd units, pacman hooks, shell startup
+  files, SSH keys and scripts in `~/.local/bin` that hide a system command.
+- **Wrong place.** New files or folders straight in your home folder.
+- **Disk.** Disk space, btrfs running out of room for new blocks, big new files.
+- **Security fixes** waiting to be installed (with `arch-audit`, optional).
+- **Unused programs** after 30 days (optional system part).
+
+The broom is plain when all is well, yellow or red when something needs you, with a
+count. Click it for the panel.
+
+## Themes
+
+The panel takes its colors from your Omarchy theme.
+
+| Tokyo Night | Catppuccin Latte | Gruvbox |
+|---|---|---|
+| <img src="screenshots/theme-tokyo-night.png" width="270" alt="Housekeeping in the Tokyo Night theme"> | <img src="screenshots/theme-catppuccin-latte.png" width="270" alt="Housekeeping in the Catppuccin Latte theme"> | <img src="screenshots/theme-gruvbox.png" width="270" alt="Housekeeping in the Gruvbox theme"> |
+
+## Install
+
+Requires Omarchy 4 (tested on 4.5) with its system Python 3 and systemd.
+
+```bash
+omarchy plugin add https://github.com/TonciZ/omarchy-housekeeping.git --enable
+```
+
+Then click the broom and press **Set up**, or run the installer yourself:
+
+```bash
+bash ~/.config/omarchy/plugins/io.github.tonciz.housekeeping/install.sh
+```
+
+The installer needs no password for the main part. It links the checker to
+`~/.local/bin/omarchy-housekeeping` and starts four systemd user units (every 10
+minutes, hourly, daily, and one that refreshes the panel). The first results show up
+within a minute or two.
+
+### The optional system part (asks for sudo)
+
+At the end the installer asks whether to add the system part. Say no and everything
+above still works. Say yes and it also:
+
+- turns on the kernel's process accounting, which records every program that runs, so
+  the panel can list programs you haven't used in 30, 60 or 90 days (from 30 days on)
+- lists programs in `/usr/bin` that no package installed, and big folders in `/var/lib`
+  that no installed package owns (often left by a removed app)
+- watches the sudo rules (`/etc/sudoers`, `/etc/sudoers.d`), which a normal user can't read
+- reports firewall (ufw) openings nothing has used for 30 days
+
+It installs `/usr/local/bin/omarchy-housekeeping-root` and two system units. They write
+to `/var/lib/omarchy-housekeeping`, readable by root and the `wheel` group only, because
+process accounting sees the programs of every user on the machine. The system part
+never deletes anything. You can add it later by running the installer again.
+
+## Clean up
+
+The panel lists what can be cleaned, each with its size and a tick box:
+
+| Item | Starts | How |
+|---|---|---|
+| Caches over 100 MB in `~/.cache` | ticked | deletes the folder (apps rebuild their cache) |
+| Old package versions | ticked | `sudo paccache -rk2` and `sudo paccache -ruk0` (keeps two versions for downgrades) |
+| Unused flatpak runtimes | ticked | `flatpak uninstall --user --unused` |
+| Unfinished downloads in your download folder | not ticked | deletes the file |
+| Packages nothing needs | not ticked | `sudo pacman -Rns`, pacman lists them and asks first |
+| Leftover `/var/lib` folders | report only | shows the command, never deletes it for you |
+
+Press **Clean**, then **Delete?** to confirm. Anything that needs sudo opens one terminal
+that asks for your password. Afterwards the panel shows how much was freed. Folders in
+`~/.local/share` are never offered for cleaning: that is your apps' data.
+
+## Safety
+
+- **It reports and never fixes on its own.** Every stop, delete and accept is a button
+  you press twice.
+- **Stop** checks the process again before acting (start time and owner, through a
+  pidfd), and never offers to stop the desktop, sound or the bar.
+- **Hiding** a finding (×) can be undone right away or later from the Hidden row. Findings
+  about startup changes and unknown programs can't be hidden, only accepted, since
+  hiding is how a malicious program would silence the check.
+- A full disk warning can be dismissed until the disk is 3% fuller. At 95% it can't be
+  dismissed.
+- Ports, startup files and home-folder entries that exist when you install it count as
+  known. Only what changes afterwards is reported.
+- Nothing goes over the network.
+
+## Settings
+
+Optional, in `~/.config/omarchy-housekeeping/config.json`. Any key you leave out keeps
+its default. A few useful ones:
+
+```json
+{
+  "known_ports": [8080, 5173],
+  "ports_file": "",
+  "quiet_apps": ["steam", "steamwebhelper", "gamescope", "obs", "HandBrake", "ghb"],
+  "disk_warn_pct": 90,
+  "cache_dir_offer_mb": 100,
+  "notify_warn_after_min": 60
+}
+```
+
+- `known_ports`: ports you expect to be open.
+- `ports_file`: a Markdown file whose table lists your known ports in its first column.
+- `quiet_apps`: programs allowed to use a lot of CPU (games, video tools).
+
+The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-housekeeping`.
+
+## What is stored
+
+| What | Where |
+|---|---|
+| Findings, samples and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
+| Settings | `~/.config/omarchy-housekeeping/config.json` |
+| System part results | `/var/lib/omarchy-housekeeping/` (root and `wheel` only) |
+| Process accounting log | `/var/log/omarchy-housekeeping/` (root only) |
+
+You can read the latest report as text with `omarchy-housekeeping text`.
+
+## Remove
+
+```bash
+bash ~/.config/omarchy/plugins/io.github.tonciz.housekeeping/uninstall.sh
+omarchy plugin remove io.github.tonciz.housekeeping
+```
+
+The uninstaller stops the timers and removes the system part if it is there (asks for
+sudo). It keeps your findings and settings. Add `--purge` to delete them too. It also
+turns process accounting off, which matters only if you use the separate `acct` package.
+
+## Requirements
+
+- Omarchy 4, Python 3 and systemd (all part of Omarchy)
+- Optional: `arch-audit` for the security-fix check (`sudo pacman -S arch-audit`), `ufw`
+  for the firewall check, `flatpak` for flatpak runtimes
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## License
+
+MIT

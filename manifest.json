@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.tonciz.housekeeping",
+  "name": "Housekeeping",
+  "version": "1.0.0",
+  "author": "Tonči Žižić",
+  "license": "MIT",
+  "description": "Watches for what silently slows the system down (runaway processes, leftovers from coding agents, restart loops, growing folders, log spam, open ports, startup changes) and cleans caches and old packages on one click.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Housekeeping",
+    "description": "A broom that turns yellow or red when something needs you. Click for findings, a scan and a one-click clean up.",
+    "category": "Status",
+    "aliases": ["cleanup", "system-check", "runaway"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

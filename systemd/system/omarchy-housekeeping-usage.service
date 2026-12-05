@@ -1,0 +1,10 @@
+[Unit]
+Description=Housekeeping: fold the process accounting log into usage.json, copy UFW rules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omarchy-housekeeping-root usage
+Nice=19
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes

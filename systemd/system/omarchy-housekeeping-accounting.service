@@ -1,0 +1,10 @@
+[Unit]
+Description=Housekeeping: switch on kernel process accounting (for the unused-programs list)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/omarchy-housekeeping-root accounting
+
+[Install]
+WantedBy=multi-user.target
