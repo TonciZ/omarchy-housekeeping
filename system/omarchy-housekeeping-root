@@ -60,32 +60,71 @@ def acct(path):
         raise OSError(err, os.strerror(err))
 
 
+# Process accounting is one switch for the whole machine. If another service runs it (the
+# `acct` package), we never take it over: we only read that service's log, and the
+# uninstaller leaves accounting alone. OWNER marks that we switched it on ourselves.
+FOREIGN_UNITS = ("psacct.service", "acct.service")
+FOREIGN_LOG = Path("/var/log/account/pacct")
+OWNER = LIB / "accounting-owner"
+
+
+def foreign_accounting():
+    for unit in FOREIGN_UNITS:
+        if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+            return unit
+    return None
+
+
 def accounting():
+    other = foreign_accounting()
+    if other:
+        OWNER.unlink(missing_ok=True)
+        print(f"process accounting is run by {other}: leaving it alone, reading its log")
+        return
     ACCT_DIR.mkdir(mode=0o700, exist_ok=True)
     if not PACCT.exists():
         PACCT.touch(mode=0o600)
     acct(PACCT)
+    OWNER.write_text("on\n")
 
 
 def usage():
-    """Fold the log into {program: last seen} and per-day start counts, then start a new log."""
-    ACCT_DIR.mkdir(mode=0o700, exist_ok=True)
-    old = ACCT_DIR / "pacct.old"
-    if PACCT.exists() and not old.exists():
-        os.replace(PACCT, old)
-    PACCT.touch(mode=0o600)
-    acct(PACCT)
-
+    """Fold the log into {program: last seen} and per-day start counts. Our own log is
+    swapped for a fresh one; another service's log is only read, from where we stopped."""
     data = load_json(LIB / "usage.json", {})
+    other = foreign_accounting()
+    if other:
+        OWNER.unlink(missing_ok=True)
+        source, start, old = FOREIGN_LOG, 0, None
+        try:
+            st = FOREIGN_LOG.stat()
+            mark = data.get("foreign_mark", {})
+            if mark.get("inode") == st.st_ino and mark.get("offset", 0) <= st.st_size:
+                start = mark["offset"]  # same file, not rotated: continue after what we read
+        except OSError:
+            source = None
+    else:
+        ACCT_DIR.mkdir(mode=0o700, exist_ok=True)
+        old = ACCT_DIR / "pacct.old"
+        if PACCT.exists() and not old.exists():
+            os.replace(PACCT, old)
+        PACCT.touch(mode=0o600)
+        acct(PACCT)
+        OWNER.write_text("on\n")
+        source, start = (old if old.exists() else None), 0
+
     data.setdefault("since", time.time())
     seen = data.setdefault("seen", {})
     counts = data.setdefault("counts", {})
     records = 0
-    if old.exists():
-        with open(old, "rb") as f:
+    if source:
+        with open(source, "rb") as f:
+            f.seek(start - start % RECORD.size)
+            done = f.tell()  # end of the last whole record read
             while chunk := f.read(RECORD.size):
                 if len(chunk) < RECORD.size:
                     break
+                done = f.tell()
                 rec = RECORD.unpack(chunk)
                 if rec[1] & 0x0F != 3:
                     continue
@@ -99,6 +138,8 @@ def usage():
                 bucket = counts.setdefault(day, {})
                 bucket[comm] = bucket.get(comm, 0) + 1
                 records += 1
+            if other:
+                data["foreign_mark"] = {"inode": os.fstat(f.fileno()).st_ino, "offset": done}
     if len(seen) > CAPS["seen"]:
         data["seen"] = dict(sorted(seen.items(), key=lambda kv: -kv[1])[:CAPS["seen"]])
     keep_days = sorted(counts)[-CAPS["counts_days"]:]
@@ -106,8 +147,10 @@ def usage():
                       for d in keep_days}
     data["last_fold"] = time.time()
     data["last_records"] = records
+    data["accounting_by"] = other or "omarchy-housekeeping"
     save_json(LIB / "usage.json", data)
-    old.unlink(missing_ok=True)  # only after the data is safely written
+    if old:
+        old.unlink(missing_ok=True)  # only after the data is safely written
 
     try:
         save_json(LIB / "ufw.json", ufw_rules())

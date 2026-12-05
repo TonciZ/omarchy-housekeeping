@@ -60,7 +60,9 @@ At the end the installer asks whether to add the system part. Say no and everyth
 above still works. Say yes and it also:
 
 - turns on the kernel's process accounting, which records every program that runs, so
-  the panel can list programs you haven't used in 30, 60 or 90 days (from 30 days on)
+  the panel can list programs you haven't used in 30, 60 or 90 days (from 30 days on).
+  If the `acct` package already runs process accounting, Housekeeping leaves it alone and
+  only reads its log
 - lists programs in `/usr/bin` that no package installed, and big folders in `/var/lib`
   that no installed package owns (often left by a removed app)
 - watches the sudo rules (`/etc/sudoers`, `/etc/sudoers.d`), which a normal user can't read
@@ -144,8 +146,8 @@ omarchy plugin remove io.github.tonciz.housekeeping
 ```
 
 The uninstaller stops the timers and removes the system part if it is there (asks for
-sudo). It keeps your findings and settings. Add `--purge` to delete them too. It also
-turns process accounting off, which matters only if you use the separate `acct` package.
+sudo). It keeps your findings and settings. Add `--purge` to delete them too. It switches
+process accounting off only if Housekeeping switched it on.
 
 ## Requirements
 
