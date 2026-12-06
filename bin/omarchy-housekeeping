@@ -1190,7 +1190,10 @@ def build_report(cfg):
     hidden_titles = load_json(STATE / "ignored.json", {})
     # "Clear hidden" in the widget: still hidden, just no longer listed. A forgotten snooze
     # lapses with the snooze itself, so the next disk warning is listed again.
-    forgotten = set(load_json(STATE / "forgotten.json", [])) & (ignore | snoozed)
+    stored = load_json(STATE / "forgotten.json", [])
+    forgotten = set(stored) & (ignore | snoozed)
+    if len(forgotten) != len(stored):  # drop lapsed ones, so a later hide is listed again
+        save_json(STATE / "forgotten.json", sorted(forgotten))
     hidden = [{"key": k, "title": hidden_titles.get(k, k)} for k in cfg["ignore"] if k not in forgotten]
     hidden += [{"key": k, "title": f"Disk warning, until {snooze[k] + 3:.0f}% full"} for k in snoozed if k not in forgotten]
     last_clean = load_json(STATE / "last_clean.json", None)

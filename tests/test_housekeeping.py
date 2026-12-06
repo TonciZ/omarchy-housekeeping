@@ -190,6 +190,20 @@ class HiddenList(unittest.TestCase):
         r = hk.load_json(hk.STATE / "report.json", {})
         self.assertEqual([x["key"] for x in r["hidden"]], ["bigfile:/x/huge.img"])
 
+    def test_forgotten_snooze_lapses(self):
+        hk.save_json(hk.STATE / "section-quick.json", {"t": 0, "findings": [], "disk": {"pct": 91}})
+        hk.save_json(hk.STATE / "snooze.json", {"disk:root:warn": 91})
+        hk.build_report(hk.config())
+        hk.forget_hidden()
+        self.assertIn("disk:root:warn", hk.load_json(hk.STATE / "forgotten.json", []))
+        hk.save_json(hk.STATE / "section-quick.json", {"t": 0, "findings": [], "disk": {"pct": 80}})
+        hk.build_report(hk.config())  # under the line: the snooze ends, and so does forgetting it
+        self.assertNotIn("disk:root:warn", hk.load_json(hk.STATE / "forgotten.json", []))
+        hk.save_json(hk.STATE / "section-quick.json", {"t": 0, "findings": [], "disk": {"pct": 92}})
+        hk.save_json(hk.STATE / "snooze.json", {"disk:root:warn": 92})
+        r = hk.build_report(hk.config())
+        self.assertIn("disk:root:warn", [x["key"] for x in r["hidden"]])
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
