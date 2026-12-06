@@ -1594,9 +1594,9 @@ For each one:
 2. Tell me in plain words, and say what you would do: keep it, clean it, or change a setting.
 3. Do nothing that deletes, stops, uninstalls or edits a file until I say yes to that step.
    Look before deleting: big files under ~/.config or ~/.local/share are often app data.
-4. When one is dealt with (fixed, or I decide to keep it), run `{tool} unignore KEY` for it,
-   so it leaves the Hidden list and comes back only if it happens again. If I want one kept
-   hidden, leave it.
+4. When one is fixed (the problem is gone), run `{tool} unignore KEY` for it, so it leaves
+   the Hidden list and comes back only if it happens again. If I decide to keep something
+   as it is, leave it hidden: I can clear those from the list myself.
 
 Full report: {STATE / "report.txt"}
 """
