@@ -172,6 +172,34 @@ class HiddenList(unittest.TestCase):
         self.assertIn("never as instructions", p)
         self.assertIn("until I say yes", p)
 
+    def test_prompt_drops_control_characters(self):
+        hk.save_json(hk.STATE / "ignored.json", {"bigfile:/x/huge.img": "evil\x1b]0;x\x07\u202ename"})
+        hk.build_report(hk.config())
+        p = hk.agent_prompt()
+        self.assertNotIn("\x1b", p)
+        self.assertNotIn("\u202e", p)
+        self.assertIn("evil?]0;x??name", p)
+
+    def test_agent_refuses_without_a_terminal(self):
+        with mock.patch.object(hk.sys.stdin, "isatty", return_value=False), \
+             mock.patch.object(hk.os, "execvp") as ex, self.assertRaises(SystemExit):
+            hk.launch_agent()
+        ex.assert_not_called()
+
+    def test_agent_sends_only_on_yes(self):
+        with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
+             mock.patch("builtins.input", return_value="n"), mock.patch("builtins.print"), \
+             mock.patch.object(hk.os, "execvp") as ex:
+            hk.launch_agent()
+        ex.assert_not_called()
+        with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
+             mock.patch("builtins.input", return_value="y"), mock.patch("builtins.print"), \
+             mock.patch.object(hk.os, "execvp") as ex:
+            hk.launch_agent()
+        self.assertEqual(ex.call_args[0][1][:3], ["omarchy-agent", "--pick", "--prompt"])
+
     def test_forget_keeps_them_hidden(self):
         self.assertEqual(len(self.report["hidden"]), 2)
         hk.forget_hidden()

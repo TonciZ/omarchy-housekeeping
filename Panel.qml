@@ -204,12 +204,13 @@ Panel {
     root.armedKey = ""
     root.runTool(["forget-hidden"], strings.t("hiddenCleared"))
   }
-  // Opens the default coding agent (omarchy-agent, as a crash notification does) with the
-  // Hidden list; the panel closes so its terminal is in view.
+  // Opens a floating terminal that shows the prompt built from the Hidden list. Only there,
+  // after reading it, the user sends it to the default agent (omarchy-agent) or copies it.
   function askAgent() {
-    if (agentRunner.running) return
-    agentRunner.errorText = ""
-    agentRunner.running = true
+    opener.command = ["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
+                      "--title=Housekeeping", "-e", root.tool, "agent"]
+    opener.running = true
+    root.close()
   }
   function unhide(key) {
     if (root.undoKey === key) root.undoKey = ""
@@ -359,27 +360,6 @@ Panel {
   }
 
   Process { id: opener }
-
-  Process {
-    id: agentRunner
-    property string errorText: ""
-    command: [root.tool, "agent"]
-    stderr: SplitParser {
-      onRead: function(line) {
-        var d = String(line || "").trim()
-        if (d !== "") agentRunner.errorText = root.plain(d).slice(0, 160)
-      }
-    }
-    onStarted: closeAfterAgent.restart()
-    onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        closeAfterAgent.stop()
-        root.setStatus(agentRunner.errorText || strings.t("failed").arg(exitCode), true)
-      }
-    }
-  }
-  // A failed launch exits at once; give it a moment before closing, so its message is seen.
-  Timer { id: closeAfterAgent; interval: 1500; onTriggered: root.close() }
 
   // If a check fails or times out, stop saying "Scanning…" after 20 minutes.
   Timer {
@@ -1094,7 +1074,6 @@ Panel {
                   visible: !!(root.report && root.report.agent)
                   normalText: "󰚩 " + strings.t("askAgent")
                   hasCursor: root.cursorKey === "btn|agent"
-                  enabled: !agentRunner.running
                   onClicked: { root.cursorKey = "btn|agent"; root.askAgent() }
                 }
                 SmallButton {

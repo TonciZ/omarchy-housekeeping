@@ -9,7 +9,8 @@
   omarchy-housekeeping clean KEY..  clean the ticked items of the clean list (the widget's Clean button)
   omarchy-housekeeping ignore KEY   stop showing one finding        housekeeping unignore KEY
   omarchy-housekeeping forget-hidden   empty the Hidden list; those findings stay hidden
-  omarchy-housekeeping agent        open the default coding agent about what Hidden lists (the widget)
+  omarchy-housekeeping agent        show what Hidden lists as a prompt; send it to the default
+                                    coding agent, or copy it, only on your answer (the widget)
   omarchy-housekeeping text | json  print the last report
 
 Findings go to $XDG_STATE_HOME/omarchy-housekeeping/report.json. Nothing is deleted or killed
@@ -1563,6 +1564,15 @@ def forget_hidden():
         build_report(config())
 
 
+# Control characters (terminal escapes) and bidi overrides could disguise what the preview
+# shows or what the agent reads; a file name can hold any of them.
+UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def printable(s):
+    return UNPRINTABLE.sub("?", str(s))
+
+
 def agent_prompt():
     """What the agent is told about the Hidden list. Titles and details hold paths and unit names
     that any program of this user can shape, so they are fenced off as data."""
@@ -1576,9 +1586,9 @@ def agent_prompt():
             details.setdefault(f.get("key"), f.get("detail") or "")
     items = []
     for x in hidden:
-        line = f"- {x['title']}\n  key: {x['key']}"
+        line = f"- {printable(x['title'])}\n  key: {printable(x['key'])}"
         if details.get(x["key"]):
-            line += f"\n  detail: {details[x['key']]}"
+            line += f"\n  detail: {printable(details[x['key']])}"
         items.append(line)
     tool = shutil.which("omarchy-housekeeping") or "omarchy-housekeeping"
     return f"""Housekeeping (the Omarchy shell plugin that reports what weighs the system down) flagged these
@@ -1606,12 +1616,36 @@ Full report: {STATE / "report.txt"}
 
 
 def launch_agent():
+    """The widget opens this in a terminal. Nothing reaches the agent before the user has read
+    the whole prompt and answered y; c copies it instead, for a manual handoff."""
+    def leave(msg):
+        print(msg)
+        if sys.stdin.isatty():
+            input("Press Enter to close. ")
+        sys.exit(1)
+    if not sys.stdin.isatty():
+        sys.exit("run this in a terminal: it shows the prompt and asks before sending it")
     prompt = agent_prompt()
     if prompt is None:
-        sys.exit("nothing is hidden")
-    if not shutil.which("omarchy-agent"):
-        sys.exit("omarchy-agent isn't installed (it comes with newer Omarchy versions)")
-    os.execvp("omarchy-agent", ["omarchy-agent", "--pick", "--prompt", prompt])
+        leave("Nothing is hidden.")
+    print("This is the prompt for your coding agent. Nothing has been sent yet.")
+    print("Read it first: the agent gets your usual tools, so it can act on what it says.\n")
+    print(prompt)
+    can_send = bool(shutil.which("omarchy-agent"))
+    can_copy = bool(shutil.which("wl-copy"))
+    choices = (["y = send it to the agent"] if can_send else []) + (["c = copy it"] if can_copy else [])
+    try:
+        answer = input("Nothing sent yet. " + ", ".join(choices + ["anything else = cancel"]) + ": ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer == "y" and can_send:
+        os.execvp("omarchy-agent", ["omarchy-agent", "--pick", "--prompt", prompt])
+    elif answer == "c" and can_copy:
+        subprocess.run(["wl-copy", "--", prompt], timeout=10)
+        print("Copied. Paste it into any agent or chat.")
+        time.sleep(1.5)
+    else:
+        print("Cancelled, nothing sent.")
 
 
 # ---------------------------------------------------------------- main
