@@ -85,7 +85,11 @@ Panel {
     if (reclaim.length) s.push("btn|clean")
     if (hidden.length) {
       s.push("fold|hidden")
-      if (expanded.hidden) hidden.forEach(function(h) { s.push("unhide|" + h.key) })
+      if (expanded.hidden) {
+        hidden.forEach(function(h) { s.push("unhide|" + h.key) })
+        if (report.agent) s.push("btn|agent")
+        s.push("btn|forget")
+      }
     }
     if (undoKey) s.push("undo")
     s.push("btn|check", "btn|report")
@@ -190,6 +194,23 @@ Panel {
     undoTimer.restart()
     root.runTool(["ignore", key])
   }
+  // "Clear hidden": empties the list, the findings stay hidden. Two presses, like the others.
+  function forgetHidden() {
+    if (root.armedKey !== "btn|forget") {
+      root.armedKey = "btn|forget"
+      disarm.restart()
+      return
+    }
+    root.armedKey = ""
+    root.runTool(["forget-hidden"], strings.t("hiddenCleared"))
+  }
+  // Opens the default coding agent (omarchy-agent, as a crash notification does) with the
+  // Hidden list; the panel closes so its terminal is in view.
+  function askAgent() {
+    if (agentRunner.running) return
+    agentRunner.errorText = ""
+    agentRunner.running = true
+  }
   function unhide(key) {
     if (root.undoKey === key) root.undoKey = ""
     root.runTool(["unignore", key], strings.t("shownAgain"))
@@ -258,6 +279,10 @@ Panel {
       root.unhide(rest)
     } else if (kind === "undo") {
       root.unhide(root.undoKey)
+    } else if (rest === "agent") {
+      root.askAgent()
+    } else if (rest === "forget") {
+      root.forgetHidden()
     } else if (rest === "clean") {
       root.cleanNow()
     } else if (rest === "check") {
@@ -334,6 +359,27 @@ Panel {
   }
 
   Process { id: opener }
+
+  Process {
+    id: agentRunner
+    property string errorText: ""
+    command: [root.tool, "agent"]
+    stderr: SplitParser {
+      onRead: function(line) {
+        var d = String(line || "").trim()
+        if (d !== "") agentRunner.errorText = root.plain(d).slice(0, 160)
+      }
+    }
+    onStarted: closeAfterAgent.restart()
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        closeAfterAgent.stop()
+        root.setStatus(agentRunner.errorText || strings.t("failed").arg(exitCode), true)
+      }
+    }
+  }
+  // A failed launch exits at once; give it a moment before closing, so its message is seen.
+  Timer { id: closeAfterAgent; interval: 1500; onTriggered: root.close() }
 
   // If a check fails or times out, stop saying "Scanning…" after 20 minutes.
   Timer {
@@ -1040,6 +1086,24 @@ Panel {
                     enabled: !runner.running
                     onClicked: root.unhide(String(hid.modelData.key))
                   }
+                }
+              }
+              Row {
+                spacing: Style.space(8)
+                SmallButton {
+                  visible: !!(root.report && root.report.agent)
+                  normalText: "󰚩 " + strings.t("askAgent")
+                  hasCursor: root.cursorKey === "btn|agent"
+                  enabled: !agentRunner.running
+                  onClicked: { root.cursorKey = "btn|agent"; root.askAgent() }
+                }
+                SmallButton {
+                  normalText: strings.t("clearHidden")
+                  armedText: strings.t("confirm.forget-hidden")
+                  armed: root.armedKey === "btn|forget"
+                  hasCursor: root.cursorKey === "btn|forget"
+                  enabled: !runner.running
+                  onClicked: { root.cursorKey = "btn|forget"; root.forgetHidden() }
                 }
               }
             }
