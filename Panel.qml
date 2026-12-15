@@ -756,7 +756,7 @@ Panel {
                       id: cardIcon
                       anchors.left: parent.left
                       anchors.verticalCenter: parent.verticalCenter
-                      text: root.sectionIcons[card.modelData.section] || "󰃢"
+                      text: card.modelData.level === "alert" ? "󰀨" : (root.sectionIcons[card.modelData.section] || "󰃢")
                       color: root.levelColor(card.modelData.level)
                     }
                     Label {
