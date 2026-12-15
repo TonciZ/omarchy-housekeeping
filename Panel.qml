@@ -181,6 +181,7 @@ Panel {
   function press(key, fid, index, action) {
     if (!action) return
     if (action.kind === "open") { root.openRow(action.target); return }
+    if (runner.running) return
     if (root.needsConfirm(action.kind) && root.armedKey !== key) {
       root.armedKey = key
       disarm.restart()
@@ -190,6 +191,7 @@ Panel {
     root.runTool(["act", fid, String(index)], strings.t("done"))
   }
   function hide(key, title) {
+    if (runner.running) return
     root.undoKey = key
     root.undoTitle = title
     undoTimer.restart()
@@ -197,6 +199,7 @@ Panel {
   }
   // "Clear hidden": empties the list, the findings stay hidden. Two presses, like the others.
   function forgetHidden() {
+    if (runner.running) return
     if (root.armedKey !== "btn|forget") {
       root.armedKey = "btn|forget"
       disarm.restart()
@@ -213,6 +216,7 @@ Panel {
     root.close()
   }
   function unhide(key) {
+    if (runner.running) return
     if (root.undoKey === key) root.undoKey = ""
     root.runTool(["unignore", key], strings.t("shownAgain"))
   }
@@ -1076,6 +1080,7 @@ Panel {
                   visible: !!(root.report && root.report.agent)
                   normalText: "󰚩 " + strings.t("askAgent")
                   hasCursor: root.cursorKey === "btn|agent"
+                  enabled: !runner.running
                   onClicked: { root.cursorKey = "btn|agent"; root.askAgent() }
                 }
                 SmallButton {
@@ -1120,6 +1125,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               normalText: strings.t("undo")
               hasCursor: root.cursorKey === "undo"
+              enabled: !runner.running
               onClicked: root.unhide(root.undoKey)
             }
             Item { id: undoRow; implicitHeight: undoButton.implicitHeight }
