@@ -674,7 +674,7 @@ Panel {
               Label {
                 width: parent.width
                 text: root.needsSetup ? "" : !root.report ? strings.t("firstCheck")
-                  : strings.t("checked").arg(root.ago(root.report.generated))
+                  : strings.t("checked").arg(root.ago((root.report.times && root.report.times.quick) || root.report.generated))
                 color: root.dim
                 font.pixelSize: Style.font.caption
               }
