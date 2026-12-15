@@ -99,7 +99,12 @@ Panel {
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  function plain(s) { return String(s === undefined || s === null ? "" : s).replace(/[<>&]/g, "").slice(0, 300) }
+  // Control and bidi characters become "?" (as in the agent prompt), so a name can't disguise itself.
+  function plain(s) {
+    return String(s === undefined || s === null ? "" : s)
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "?")
+      .replace(/[<>&]/g, "").slice(0, 300)
+  }
   function num(n) { return Commons.I18n.formatNumber(n, 0) }
   function human(n) {
     n = Number(n || 0)
