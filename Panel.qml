@@ -43,6 +43,9 @@ Panel {
   readonly property var reclaim: report && report.reclaim ? report.reclaim : []
   readonly property var chosen: reclaim.filter(function(x) { return root.picked(x) })
   readonly property real chosenSize: chosen.reduce(function(a, x) { return a + Number(x.size || 0) }, 0)
+  // Where the sizes end, and "up to N GB" above them: clear of the × only when a row has one.
+  readonly property real sizeInset: reclaim.some(function(x) { return !root.tickable(x) })
+    ? Style.space(6) + Style.space(22) + Style.space(4) : Style.space(10)
   readonly property bool chosenSudo: chosen.some(function(x) { return !!x.sudo })
   readonly property var lastClean: report && report.last_clean ? report.last_clean : null
   readonly property bool cleanFailed: !!(root.lastClean && root.lastClean.left > 0)
@@ -927,6 +930,7 @@ Panel {
                 }
                 Label {
                   anchors.right: parent.right
+                  anchors.rightMargin: root.sizeInset
                   visible: root.reclaim.length > 0
                   text: strings.t("canFree").arg(root.human(root.report && root.report.reclaim_total || 0))
                   color: root.dim
@@ -988,7 +992,7 @@ Panel {
                     id: pickSize
                     // Same right edge on every row, with or without the ×.
                     anchors.right: parent.right
-                    anchors.rightMargin: Style.space(6) + pickDismiss.width + Style.space(4)
+                    anchors.rightMargin: root.sizeInset
                     anchors.verticalCenter: parent.verticalCenter
                     text: pickRow.modelData.size ? root.human(pickRow.modelData.size) : ""
                     color: pickRow.on ? root.fg : root.dim
