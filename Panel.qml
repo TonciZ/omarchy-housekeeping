@@ -789,6 +789,9 @@ Panel {
           contentHeight: column.implicitHeight
           clip: true
           boundsBehavior: Flickable.StopAtBounds
+          // A status line, the Undo bar or a changed list can push the cursor out of view.
+          onHeightChanged: revealLater.restart()
+          onContentHeightChanged: revealLater.restart()
           readonly property bool overflows: flick.contentHeight > flick.height + 1
           QQC.ScrollBar.vertical: QQC.ScrollBar {
             id: flickBar
