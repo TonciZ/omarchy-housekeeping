@@ -311,11 +311,22 @@ class ReportRebuild(unittest.TestCase):
         cache.mkdir(parents=True, exist_ok=True)
         hk.save_json(hk.STATE / "section-hourly.json", {"t": hk.time.time(), "findings": [],
                                                          "cache": {str(cache): 900 * hk.MB}})
-        with mock.patch.object(hk.subprocess, "run") as run:
+        with mock.patch.object(hk.subprocess, "run") as run, mock.patch.object(hk, "du_size", return_value=900 * hk.MB):
             hk.clean_done(["cache:stuck=1000", "cache:gone=500"])
         run.assert_called_once()  # the re-measure, stubbed: no real systemctl
         last = hk.load_json(hk.STATE / "last_clean.json", {})
         self.assertEqual((last["left"], last["freed"]), (1, 500))
+
+    def test_a_cache_an_app_made_again_counts_as_cleaned(self):
+        cache = hk.CACHE_HOME / "remade"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "lock").write_bytes(b"x")
+        hk.save_json(hk.STATE / "section-hourly.json", {"t": hk.time.time(), "findings": [],
+                                                         "cache": {str(cache): 1300 * hk.MB}})
+        with mock.patch.object(hk.subprocess, "run"):
+            hk.clean_done([f"cache:remade={1300 * hk.MB}"])
+        last = hk.load_json(hk.STATE / "last_clean.json", {})
+        self.assertEqual((last["left"], last["freed"]), (0, 1300 * hk.MB))
 
     def test_clean_rows_say_what_goes(self):
         cache = hk.CACHE_HOME / "shown"

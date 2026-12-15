@@ -1506,12 +1506,20 @@ def current_clean_list():
 def clean_done(sizes):
     """Freed = the sizes of the picked items that are now gone. (Btrfs frees space lazily,
     so a before/after look at free space reads near 0 right after deleting.)"""
-    if any(i.startswith(("pkg=", "orphans=", "flatpak=")) for i in sizes):
+    extra = any(i.startswith(("pkg=", "orphans=", "flatpak=")) for i in sizes)
+    # A running app can recreate its cache folder at once; measured again, a nearly empty
+    # one drops off the list instead of counting as not cleaned.
+    caches = {i.rpartition("=")[0].partition(":")[2] for i in sizes if i.startswith("cache:")}
+    if extra or caches:
         with locked():  # measure these again now, not at the next hourly check
             path = STATE / "section-hourly.json"
             h = load_json(path, {})
-            h.setdefault("reclaim_extra", {}).update({"pkg_cache": pkg_prunable(), "flatpak_unused": flatpak_unused(),
-                                                      "orphans": len(run(["pacman", "-Qdtq"]).split())})
+            if extra:
+                h.setdefault("reclaim_extra", {}).update({"pkg_cache": pkg_prunable(), "flatpak_unused": flatpak_unused(),
+                                                          "orphans": len(run(["pacman", "-Qdtq"]).split())})
+            for p in h.get("cache", {}):
+                if Path(p).name in caches and os.path.isdir(p):
+                    h["cache"][p] = du_size(p)
             save_json(path, h)
     still = {x["key"] for x in current_clean_list()}
     freed = 0
