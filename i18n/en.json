@@ -73,6 +73,7 @@
   "finishInTerminal": "Finish in the terminal",
   "freed": "Freed %1",
   "cleaned": "Cleaned",
+  "cleanedPartly": "Not everything was cleaned. Details: Report",
   "scanStuck": "The scan didn't finish. Details: Report",
   "setUp": "Set up",
   "setUpHint": "Installs the checks for your user (systemd timers, no password). The installer then offers the optional system part, which needs sudo.",

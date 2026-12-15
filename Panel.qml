@@ -42,6 +42,7 @@ Panel {
   readonly property real chosenSize: chosen.reduce(function(a, x) { return a + Number(x.size || 0) }, 0)
   readonly property bool chosenSudo: chosen.some(function(x) { return !!x.sudo })
   readonly property var lastClean: report && report.last_clean ? report.last_clean : null
+  readonly property bool cleanFailed: !!(root.lastClean && root.lastClean.left > 0)
   readonly property int warnCount: urgent.length
   readonly property string level: report ? String(report.level) : "none"
 
@@ -784,19 +785,22 @@ Panel {
 
             // ---- clean: tick what to remove, one button, then "Freed X"
             Rectangle {
+              id: freedBanner
               width: column.width
               visible: !!root.lastClean
               height: visible ? freedRow.implicitHeight + Style.space(20) : 0
               radius: Math.min(6, Style.cornerRadius || 0)
-              color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14)
+              readonly property color tint: root.cleanFailed ? Commons.Color.urgent : Commons.Color.accent
+              color: Qt.rgba(tint.r, tint.g, tint.b, 0.14)
               Row {
                 id: freedRow
                 anchors.centerIn: parent
                 spacing: Style.space(10)
-                Label { text: "󰄬"; color: Commons.Color.accent; font.pixelSize: Style.font.title; anchors.verticalCenter: parent.verticalCenter }
+                Label { text: root.cleanFailed ? "󰀨" : "󰄬"; color: freedBanner.tint; font.pixelSize: Style.font.title; anchors.verticalCenter: parent.verticalCenter }
                 Label {
                   anchors.verticalCenter: parent.verticalCenter
-                  text: root.lastClean && root.lastClean.freed > 0 ? strings.t("freed").arg(root.human(root.lastClean.freed))
+                  text: root.cleanFailed ? strings.t("cleanedPartly")
+                    : root.lastClean && root.lastClean.freed > 0 ? strings.t("freed").arg(root.human(root.lastClean.freed))
                     : strings.t("cleaned")
                   font.pixelSize: Style.font.subtitle
                   font.bold: true
