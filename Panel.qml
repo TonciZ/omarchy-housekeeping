@@ -316,7 +316,6 @@ Panel {
     root.cursorKey = s[i]
     // A plain move: the layout is settled, so scroll now. While a key repeats (25 ms) the delayed
     // reveal would never fire and the cursor would leave the screen.
-    revealLater.stop()
     root.revealNow()
   }
   function activateCursor() {
