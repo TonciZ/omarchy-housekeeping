@@ -882,9 +882,12 @@ Panel {
                 id: freedRow
                 anchors.centerIn: parent
                 spacing: Style.space(10)
-                Label { text: root.cleanFailed ? "󰀨" : "󰄬"; color: freedBanner.tint; font.pixelSize: Style.font.title; anchors.verticalCenter: parent.verticalCenter }
+                Label { id: freedGlyph; text: root.cleanFailed ? "󰀨" : "󰄬"; color: freedBanner.tint; font.pixelSize: Style.font.title; anchors.verticalCenter: parent.verticalCenter }
                 Label {
                   anchors.verticalCenter: parent.verticalCenter
+                  // Never wider than the banner minus its padding: wraps instead of touching the edges.
+                  width: Math.min(implicitWidth, freedBanner.width - 2 * Style.space(12) - freedGlyph.width - freedRow.spacing)
+                  wrapMode: Text.Wrap
                   text: root.cleanFailed ? strings.t("cleanedPartly")
                     : root.lastClean && root.lastClean.freed > 0 ? strings.t("freed").arg(root.human(root.lastClean.freed))
                     : strings.t("cleaned")
