@@ -409,7 +409,25 @@ Panel {
       flick.contentY = Math.min(top, p.y + item.height - flick.height + Style.space(4))
   }
 
+  // Enter or x on a control the mouse wheel scrolled out of view only brings it back: a question
+  // such as "Stop it?" or "Delete 3.7 GB?" is never asked or confirmed off screen. Keys only:
+  // a click lands on what the pointer can see, even on a row cut by the edge of the list.
+  function bringCursorBack() {
+    var item = root.revealItem
+    if (!item || !flick || !item.hasCursor) return false
+    for (var q = item; q && q !== column; q = q.parent) {}
+    if (!q) return false  // a footer button: always in view
+    var p = item.mapToItem(column, 0, 0)
+    if (p.y >= flick.contentY - 1 && p.y + item.height <= flick.contentY + flick.height + 1) return false
+    root.followCursor = true
+    root.revealNow()
+    return true
+  }
+  // One held Enter, Space or x is one press: its repeats never confirm what the first press armed.
+  property bool keyHeld: false
+
   onOpenedChanged: if (!opened) {
+    keyHeld = false
     armedKey = ""
     cursorKey = ""
     if (statusBad) { status = ""; statusBad = false }
@@ -750,11 +768,15 @@ Panel {
       onCloseRequested: root.close()
       onMoveRequested: function(dx, dy) { root.moveCursor(dy !== 0 ? dy : dx) }
       onTabRequested: function(direction) { root.moveCursor(direction, true) }
-      onActivateRequested: root.activateCursor()
-      onDeleteRequested: root.hideCursor()
+      onActivateRequested: { if (root.keyHeld) return; root.keyHeld = true; if (!root.bringCursorBack()) root.activateCursor() }
+      onDeleteRequested: { if (root.keyHeld) return; root.keyHeld = true; if (!root.bringCursorBack()) root.hideCursor() }
+      Keys.onReleased: function(event) {
+        if (!event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space
+            || event.key === Qt.Key_Delete || event.key === Qt.Key_X)) root.keyHeld = false
+      }
       onTextKey: function(t) {
         if (t === "r") root.checkNow()
-        else if (t === "x") root.hideCursor()
+        else if (t === "x") { if (!root.bringCursorBack()) root.hideCursor() }
         else if (t === "u" && root.undoKey) root.unhide(root.undoKey)
       }
 

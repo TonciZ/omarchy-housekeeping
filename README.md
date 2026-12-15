@@ -94,7 +94,8 @@ that asks for your password. Afterwards the panel shows how much was freed. Fold
 ## Safety
 
 - **It reports and never fixes on its own.** Every stop, delete and accept is a button
-  you press twice.
+  you press twice. Holding a key down counts as one press, and Enter on a button the mouse
+  scrolled out of view only brings it back into view first.
 - **Stop** checks the process again before acting (start time and owner, through a
   pidfd), and never offers to stop the desktop, sound or the bar.
 - Cards about a service have **Open log**, which shows its last 300 log lines in a terminal
