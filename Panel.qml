@@ -1041,6 +1041,7 @@ Panel {
                 fontFamily: root.fontFamily
                 bordered: true
                 hasCursor: root.cursorKey === "btn|clean"
+                onHasCursorChanged: if (hasCursor) root.reveal(this)
                 CursorRing { visible: parent.hasCursor }
                 enabled: root.chosen.length > 0 && !runner.running
                 onClicked: { root.cursorKey = "btn|clean"; root.cleanNow() }
