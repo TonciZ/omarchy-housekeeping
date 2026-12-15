@@ -17,6 +17,7 @@ Findings go to $XDG_STATE_HOME/omarchy-housekeeping/report.json. Nothing is dele
 except through `act` and `clean`, which only the user starts, from the widget.
 """
 
+import datetime
 import fcntl
 import hashlib
 import json
@@ -157,10 +158,28 @@ def config():
     path = CONFIG / "config.json"
     if path.exists():
         try:
-            cfg.update(json.loads(path.read_text()))
+            user = json.loads(path.read_text())
         except (OSError, ValueError) as e:
             CONFIG_ERROR.append(str(e))
+            return cfg
+        if not isinstance(user, dict):
+            CONFIG_ERROR.append("settings must be a JSON object")
+            return cfg
+        # A wrong type (e.g. "ignore": null) would crash every report rebuild: keep the default.
+        for k, v in user.items():
+            if k in DEFAULTS and not right_type(v, DEFAULTS[k]):
+                CONFIG_ERROR.append(f"{k}: wrong type")
+            else:
+                cfg[k] = v
     return cfg
+
+
+def right_type(v, default):
+    if isinstance(default, bool):
+        return isinstance(v, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, type(default))
 
 
 def run(cmd, timeout=60):
@@ -1082,7 +1101,8 @@ def check_daily(cfg, errors):
     def drag():
         """Background services that never spike but add up: CPU-hours yesterday."""
         cpu_day = load_json(STATE / "samples.json", {}).get("cpu_day", {})
-        yesterday = time.strftime("%Y-%m-%d", time.localtime(now - DAY))
+        # By calendar date: now - 24 h lands two days back just after a spring DST change.
+        yesterday = (datetime.date.fromtimestamp(now) - datetime.timedelta(days=1)).isoformat()
         out = []
         for label, secs in sorted(cpu_day.get(yesterday, {}).items(), key=lambda kv: -kv[1])[:10]:
             if label == "Hyprland" or critical(label) or label in cfg["quiet_apps"]:
@@ -1116,10 +1136,12 @@ def clean_list(cfg, h, d, scan):
     out = []
     extra = h.get("reclaim_extra", {})
     if extra.get("pkg_cache", 0) > 300 * MB:
-        out.append({"key": "pkg", "what": "Old package versions", "size": extra["pkg_cache"], "sudo": True, "pick": True})
+        out.append({"key": "pkg", "what": "Old package versions", "detail": "Keeps the two newest versions of each, for downgrades",
+                    "size": extra["pkg_cache"], "sudo": True, "pick": True})
     for p, size in sorted(h.get("cache", {}).items(), key=lambda kv: -kv[1])[:6]:
         if size >= cfg["cache_dir_offer_mb"] * MB and os.path.isdir(p):
-            out.append({"key": f"cache:{Path(p).name}", "what": f"{Path(p).name} cache", "size": size, "sudo": False, "pick": True})
+            out.append({"key": f"cache:{Path(p).name}", "what": f"{Path(p).name} cache", "detail": tilde(p), "size": size,
+                        "sudo": False, "pick": True})
     for x in d.get("partial", []):
         if os.path.isfile(x["path"]):
             out.append({"key": f"partial:{x['path']}", "what": x["what"], "detail": tilde(x["path"]), "size": x["size"],
@@ -1147,12 +1169,15 @@ def build_report(cfg):
     for s in sections.values():
         findings += s.get("findings", [])
     up = uptime()
+    boot = boot_id()
     for name, data in sections.items():
         for err in data.get("errors", []):
             findings.append(finding(f"error:{name}:{err.split(':', 1)[0]}", "warn", "Housekeeping",
                                     f"Part of the {name} check failed", err[:200]))
         age = time.time() - (data.get("t") or 0)
-        if age > 3 * PERIODS[name] and up > 3 * PERIODS[name] + 1800:
+        # Awake time: the quick and hourly timers pause during suspend, the wall clock doesn't.
+        awake = time.monotonic() - data["mono"] if data.get("boot") == boot and data.get("mono") is not None else age
+        if awake > 3 * PERIODS[name] and up > 3 * PERIODS[name] + 1800:
             findings.append(finding(f"stale:{name}", "warn", "Housekeeping", f"The {name} check stopped running",
                                     f"Last run {dur(age)} ago. Details: journalctl --user -u omarchy-housekeeping-{name}"))
     if CONFIG_ERROR:
@@ -1187,7 +1212,9 @@ def build_report(cfg):
         snooze.pop("disk:root:warn")  # back under the line: the next warning starts fresh
         save_json(STATE / "snooze.json", snooze)
     snoozed = {k for k, v in snooze.items() if pct_now < v + 3}
-    shown = [f for f in findings if not (f["ignorable"] and (f["key"] in ignore or f["key"] in snoozed))]
+    def hidden_key(k):  # a hidden red CPU card also hides the yellow one for the same program
+        return k in ignore or (k.startswith("cpu:") and k.endswith(":warn") and k[:-5] + ":alert" in ignore)
+    shown = [f for f in findings if not (f["ignorable"] and (hidden_key(f["key"]) or f["key"] in snoozed))]
     hidden_titles = load_json(STATE / "ignored.json", {})
     # "Clear hidden" in the widget: still hidden, just no longer listed. A forgotten snooze
     # lapses with the snooze itself, so the next disk warning is listed again.
@@ -1428,8 +1455,8 @@ def forget_cache(name):
         if data:
             gone = str(CACHE_HOME / name)
             data["cache"] = {p: v for p, v in data.get("cache", {}).items() if p != gone}
-            data["findings"] = [x for x in data.get("findings", []) if gone not in str(x.get("ref") or "")
-                                and gone not in x.get("key", "")]
+            data["findings"] = [x for x in data.get("findings", []) if x.get("key") != "grow:" + gone
+                                and str(x.get("ref") or "") != gone]
             save_json(path, data)
         build_report(config())
 
@@ -1492,8 +1519,9 @@ def clean_done(sizes):
         key, _, size = item.rpartition("=")
         if key not in still and size.isdigit():
             freed += int(size)
+    left = sum(1 for item in sizes if item.rpartition("=")[0] in still)
     with locked():
-        save_json(STATE / "last_clean.json", {"freed": freed, "t": time.time()})
+        save_json(STATE / "last_clean.json", {"freed": freed, "t": time.time(), "left": left})
     # Re-measure (package cache, orphans), so the list matches what is left.
     subprocess.run(["systemctl", "--user", "start", "--no-block", "omarchy-housekeeping-quick.service",
                     "omarchy-housekeeping-hourly.service"])
@@ -1658,6 +1686,7 @@ def run_section(name, cfg):
     data = guarded(name, errors, CHECKS[name], cfg, errors) or {"findings": []}
     data["errors"] = errors
     data["t"] = time.time()
+    data["mono"], data["boot"] = time.monotonic(), boot_id()
     with locked():
         save_json(STATE / f"section-{name}.json", data)
 

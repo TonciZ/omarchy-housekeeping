@@ -233,5 +233,136 @@ class HiddenList(unittest.TestCase):
         self.assertIn("disk:root:warn", [x["key"] for x in r["hidden"]])
 
 
+class ReportRebuild(unittest.TestCase):
+    """build_report against hand-written section files."""
+
+    def setUp(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+        hk.CONFIG.mkdir(parents=True, exist_ok=True)
+        hk.CONFIG_ERROR.clear()
+        for f in ("forgotten.json", "ignored.json", "snooze.json", "report.json", "last_clean.json"):
+            (hk.STATE / f).unlink(missing_ok=True)
+        (hk.CONFIG / "config.json").unlink(missing_ok=True)
+        now = hk.time.time()
+        for s in hk.PERIODS:
+            hk.save_json(hk.STATE / f"section-{s}.json", {"findings": [], "t": now})
+        self.uptime = mock.patch.object(hk, "uptime", return_value=10 * hk.DAY)
+        self.uptime.start()
+
+    def tearDown(self):
+        self.uptime.stop()
+        hk.CONFIG_ERROR.clear()
+
+    def keys(self, report):
+        return [f["key"] for f in report["findings"]]
+
+    def test_suspend_does_not_make_a_check_stale(self):
+        t = hk.time.time() - 10 * 3600
+        hk.save_json(hk.STATE / "section-hourly.json", {"findings": [], "t": t, "mono": hk.time.monotonic() - 60,
+                                                         "boot": hk.boot_id()})
+        self.assertNotIn("stale:hourly", self.keys(hk.build_report(hk.config())))
+        hk.save_json(hk.STATE / "section-hourly.json", {"findings": [], "t": t, "mono": hk.time.monotonic() - 4 * 3600,
+                                                         "boot": hk.boot_id()})
+        self.assertIn("stale:hourly", self.keys(hk.build_report(hk.config())))
+
+    def test_section_from_before_the_update_uses_wall_clock(self):
+        hk.save_json(hk.STATE / "section-hourly.json", {"findings": [], "t": hk.time.time() - 10 * 3600})
+        self.assertIn("stale:hourly", self.keys(hk.build_report(hk.config())))
+
+    def test_wrong_typed_settings_keep_the_defaults(self):
+        for user, key in (({"ignore": None}, "ignore"), (["ab"], None), ({"cpu_warn_pct": True}, "cpu_warn_pct")):
+            hk.CONFIG_ERROR.clear()
+            (hk.CONFIG / "config.json").write_text(json.dumps(user))
+            cfg = hk.config()
+            if key:
+                self.assertEqual(cfg[key], hk.DEFAULTS[key])
+            self.assertEqual(cfg, hk.DEFAULTS)
+            self.assertIn("error:config", self.keys(hk.build_report(cfg)), user)
+
+    def test_good_settings_are_used(self):
+        (hk.CONFIG / "config.json").write_text(json.dumps({"cpu_warn_pct": 70.5, "known_ports": [8080], "mine": 1}))
+        cfg = hk.config()
+        self.assertEqual((cfg["cpu_warn_pct"], cfg["known_ports"], cfg["mine"]), (70.5, [8080], 1))
+        self.assertEqual(hk.CONFIG_ERROR, [])
+
+    def test_hidden_red_cpu_card_hides_the_yellow_one(self):
+        warn = hk.finding("cpu:qemu:warn", "warn", "Load", "qemu uses 80% CPU")
+        alert = hk.finding("cpu:qemu:alert", "alert", "Load", "qemu uses 200% CPU")
+        hk.save_json(hk.STATE / "section-quick.json", {"findings": [warn], "t": hk.time.time()})
+        hk.save_json(hk.CONFIG / "config.json", {"ignore": ["cpu:qemu:alert"]})
+        r = hk.build_report(hk.config())
+        self.assertNotIn("cpu:qemu:warn", self.keys(r))
+        self.assertEqual(r["level"], "ok")
+        hk.save_json(hk.STATE / "section-quick.json", {"findings": [alert], "t": hk.time.time()})
+        hk.save_json(hk.CONFIG / "config.json", {"ignore": ["cpu:qemu:warn"]})
+        self.assertIn("cpu:qemu:alert", self.keys(hk.build_report(hk.config())))
+
+    def test_clearing_one_cache_keeps_a_similar_ones_warning(self):
+        c = hk.CACHE_HOME
+        hk.save_json(hk.STATE / "section-hourly.json", {"t": hk.time.time(), "findings": [
+            hk.finding(f"grow:{c}/go", "warn", "Disk", "go grew"),
+            hk.finding(f"grow:{c}/go-build", "warn", "Disk", "go-build grew")]})
+        hk.forget_cache("go")
+        left = [f["key"] for f in hk.load_json(hk.STATE / "section-hourly.json", {})["findings"]]
+        self.assertEqual(left, [f"grow:{c}/go-build"])
+
+    def test_a_clean_that_left_items_behind_says_so(self):
+        cache = hk.CACHE_HOME / "stuck"
+        cache.mkdir(parents=True, exist_ok=True)
+        hk.save_json(hk.STATE / "section-hourly.json", {"t": hk.time.time(), "findings": [],
+                                                         "cache": {str(cache): 900 * hk.MB}})
+        with mock.patch.object(hk.subprocess, "run") as run:
+            hk.clean_done(["cache:stuck=1000", "cache:gone=500"])
+        run.assert_called_once()  # the re-measure, stubbed: no real systemctl
+        last = hk.load_json(hk.STATE / "last_clean.json", {})
+        self.assertEqual((last["left"], last["freed"]), (1, 500))
+
+    def test_clean_rows_say_what_goes(self):
+        cache = hk.CACHE_HOME / "shown"
+        cache.mkdir(parents=True, exist_ok=True)
+        hourly = {"cache": {str(cache): 500 * hk.MB}, "reclaim_extra": {"pkg_cache": 400 * hk.MB}}
+        items = {x["key"]: x for x in hk.clean_list(dict(hk.DEFAULTS), hourly, {}, {})}
+        self.assertEqual(items["cache:shown"]["detail"], "~/cache/shown")
+        self.assertIn("two newest versions", items["pkg"]["detail"])
+
+
+class Yesterday(unittest.TestCase):
+    def test_spring_dst_change_reads_the_right_day(self):
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Zagreb"
+        hk.time.tzset()
+        try:
+            now = hk.time.mktime((2027, 3, 29, 0, 15, 0, 0, 0, -1))  # 23 h after midnight of the 28th
+            samples = {"cpu_day": {"2027-03-27": {"wrong-day": 9 * 3600}, "2027-03-28": {"right-day": 9 * 3600}}}
+
+            def only_drag(name, errors, fn, *args):
+                return fn(*args) if name == "slow drag" else None
+            with mock.patch.object(hk, "load_json", side_effect=lambda p, d: samples if p.name == "samples.json" else d), \
+                    mock.patch.object(hk.time, "time", return_value=now), mock.patch.object(hk, "guarded", side_effect=only_drag):
+                titles = [f["title"] for f in hk.check_daily(dict(hk.DEFAULTS), [])["findings"]]
+            self.assertEqual(titles, ["right-day used 9.0 CPU-hours yesterday"])
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            hk.time.tzset()
+
+
+class NotificationText(unittest.TestCase):
+    def test_markup_characters_are_dropped(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+        (hk.STATE / "notified.json").unlink(missing_ok=True)
+        f = hk.finding("x", "alert", "Load", "<img src=x>&amp; ‮")
+        env = {k: v for k, v in os.environ.items() if k != "HOUSEKEEPING_QUIET"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(hk.shutil, "which", return_value="/bin/true"), \
+                mock.patch.object(hk.subprocess, "Popen") as popen:
+            hk.notify({"findings": [f]}, dict(hk.DEFAULTS))
+        popen.assert_called_once()
+        for arg in popen.call_args[0][0]:
+            self.assertFalse(set("<>&") & set(arg), arg)
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())
