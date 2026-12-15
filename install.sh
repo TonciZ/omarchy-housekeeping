@@ -14,13 +14,7 @@ mkdir -p "$BIN" "$UNITS"
 ln -sfn "$DIR/bin/omarchy-housekeeping" "$BIN/omarchy-housekeeping"
 install -m644 "$DIR"/systemd/user/omarchy-housekeeping-* "$UNITS/"
 systemctl --user daemon-reload
-systemctl --user enable --now omarchy-housekeeping-quick.timer omarchy-housekeeping-hourly.timer \
-  omarchy-housekeeping-daily.timer omarchy-housekeeping-report.path
-systemctl --user start --no-block omarchy-housekeeping-quick.service omarchy-housekeeping-hourly.service \
-  omarchy-housekeeping-daily.service
-echo "Done. The first results appear in the widget within a minute or two."
 echo
-
 cat <<'TEXT'
 Optional system part (needs sudo). It adds:
   - programs in /usr/bin that no package installed, and big leftover folders in /var/lib
@@ -28,14 +22,24 @@ Optional system part (needs sudo). It adds:
 It installs /usr/local/bin/omarchy-housekeeping-root and a timer that runs it every 6 hours.
 Its results are readable by the wheel group only. It never deletes anything.
 TEXT
-read -r -p "Install the system part now? [y/N] " answer
+read -r -p "Install the system part now? [y/N] " answer || answer=""
 if [[ "${answer,,}" == y* ]]; then
-  sudo install -m755 "$DIR/system/omarchy-housekeeping-root" /usr/local/bin/omarchy-housekeeping-root
-  sudo install -m644 "$DIR"/systemd/system/omarchy-housekeeping-* /etc/systemd/system/
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now omarchy-housekeeping-usage.timer
-  sudo systemctl start omarchy-housekeeping-usage.service
-  echo "System part installed. Remove it any time with: bash \"$DIR/uninstall.sh\""
+  if sudo install -m755 "$DIR/system/omarchy-housekeeping-root" /usr/local/bin/omarchy-housekeeping-root &&
+     sudo install -m644 "$DIR"/systemd/system/omarchy-housekeeping-* /etc/systemd/system/ &&
+     sudo systemctl daemon-reload && sudo systemctl enable --now omarchy-housekeeping-usage.timer; then
+    sudo systemctl start omarchy-housekeeping-usage.service || true
+    echo "System part installed. Remove it any time with: bash \"$DIR/uninstall.sh\""
+  else
+    echo "System part not installed. Run this installer again to retry."
+  fi
 else
   echo "Skipped. Run this installer again any time to add it."
 fi
+echo
+
+# The checks start last, so they see the system part's own units as already there, not as new.
+systemctl --user enable --now omarchy-housekeeping-quick.timer omarchy-housekeeping-hourly.timer \
+  omarchy-housekeeping-daily.timer omarchy-housekeeping-report.path
+systemctl --user start --no-block omarchy-housekeeping-quick.service omarchy-housekeeping-hourly.service \
+  omarchy-housekeeping-daily.service
+echo "Done. The first results appear in the widget within a minute or two."
