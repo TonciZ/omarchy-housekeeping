@@ -1,5 +1,5 @@
 [Unit]
-Description=Fold the process accounting log every 6 hours
+Description=Housekeeping: copy UFW rules and list unowned programs every 6 hours
 
 [Timer]
 OnBootSec=30min
