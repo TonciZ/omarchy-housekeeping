@@ -355,7 +355,7 @@ Panel {
     armedKey = ""
     cursorKey = ""
     if (statusBad) { status = ""; statusBad = false }
-  }
+  } else if (needsSetup) cursorKey = "btn|setup"  // so Enter sets up, as the hint says
 
   readonly property real cpuValue: report && report.cpu_pct !== undefined && report.cpu_pct !== null ? report.cpu_pct : -1
   readonly property real ramValue: report && report.memory && report.memory.total
