@@ -1132,7 +1132,7 @@ Panel {
             }
             Column {
               width: parent.width
-              visible: root.isOpen("hidden")
+              visible: root.isOpen("hidden") && root.hidden.length > 0
               leftPadding: Style.space(34)
               spacing: Style.space(6)
               Repeater {
