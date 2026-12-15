@@ -1,6 +1,7 @@
 {
   "noReport": "No report yet",
   "broken": "Report can't be read",
+  "brokenHint": "Press Report for the last text report",
   "firstCheck": "The first check runs within 10 minutes",
   "allClear": "All good",
   "issues": {
@@ -59,7 +60,9 @@
   "checkNow": "Scan",
   "checking": "Scanning…",
   "fullReport": "Report",
-  "keys": "↑↓ move   Enter tick   x dismiss   r scan   Esc close",
+  "keys": "Tab/↑↓ move   Enter tick   x dismiss   r scan   Esc close",
+  "keysUndo": "u undo   Tab/↑↓ move   x dismiss   Esc close",
+  "keysSetup": "Enter set up   Esc close",
   "scanDone": "Scan done",
   "cleanTitle": "Clean up",
   "nothingToClean": "Nothing to clean",

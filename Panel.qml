@@ -20,6 +20,8 @@ Panel {
   // The installer shipped with the public plugin; empty where the checker is set up by hand.
   readonly property string setupScript: String(Qt.resolvedUrl("install.sh")).replace(/^file:\/\//, "")
   readonly property bool needsSetup: !report && !reportBroken && setupScript !== ""
+  // Set when Set up is pressed; the button stays, so a cancelled install can be retried.
+  property bool setupStarted: false
 
   property var report: null
   property bool reportBroken: false
@@ -53,7 +55,8 @@ Panel {
   readonly property color faint: Qt.rgba(fg.r, fg.g, fg.b, 0.06)
   readonly property color hoverFill: Qt.rgba(fg.r, fg.g, fg.b, 0.11)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property color levelTint: level === "alert" ? Commons.Color.urgent
+  readonly property color levelTint: reportBroken ? Commons.Color.warning
+    : level === "alert" ? Commons.Color.urgent
     : level === "warn" ? Commons.Color.warning : Commons.Color.accent
 
   readonly property var sectionOrder: ["Load", "Left running", "Services", "Disk", "Logs", "Network", "Autostart", "Security", "Housekeeping"]
@@ -68,14 +71,25 @@ Panel {
   }
   readonly property var noteSections: sectionOrder.filter(function(s) { return !!notesBySection[s] })
 
-  // Every place the keyboard cursor can stop, in reading order.
+  readonly property bool busyHasData: !!report && ((report.top_cpu || []).length + (report.top_ram || []).length) > 0
+  readonly property int unusedCount: {
+    var u = report && report.usage ? report.usage : ({})
+    if (u.tracked_days === undefined || u.tracked_days < 30) return 0
+    return (u.never || []).length + (u["30"] || []).length + (u["60"] || []).length + (u["90"] || []).length
+  }
+
+  // Every place the keyboard cursor can stop, in reading order: each one is a visible
+  // control that does something, so Tab and the arrows reach every button.
   readonly property var stops: {
+    if (needsSetup) return ["btn|setup"]
     var s = []
     urgent.forEach(function(f) {
       (f.actions || []).forEach(function(a, i) { s.push("act|" + f.id + "|" + i) })
       if (f.ignorable) s.push("hide|" + f.key)
     })
-    s.push("fold|busy")
+    reclaim.forEach(function(r) { s.push((root.tickable(r) ? "pick|" : "hide|") + r.key) })
+    if (chosen.length) s.push("btn|clean")
+    if (busyHasData) s.push("fold|busy")
     noteSections.forEach(function(name) {
       s.push("fold|" + name)
       if (expanded[name]) notesBySection[name].forEach(function(f) {
@@ -83,8 +97,7 @@ Panel {
         if (f.ignorable) s.push("hide|" + f.key)
       })
     })
-    reclaim.forEach(function(r) { s.push((root.tickable(r) ? "pick|" : "hide|") + r.key) })
-    if (reclaim.length) s.push("btn|clean")
+    if (unusedCount > 0) s.push("fold|usage")
     if (hidden.length) {
       s.push("fold|hidden")
       if (expanded.hidden) {
@@ -95,7 +108,16 @@ Panel {
     }
     if (undoKey) s.push("undo")
     s.push("btn|check", "btn|report")
-    return s
+    return s.filter(function(k, i) { return s.indexOf(k) === i })
+  }
+  // Where the cursor was, so it lands on a neighbour when an action removes its row.
+  property int cursorIndex: 0
+  onCursorKeyChanged: { var i = stops.indexOf(cursorKey); if (i >= 0) cursorIndex = i }
+  onStopsChanged: {
+    if (cursorKey === "") return
+    var i = stops.indexOf(cursorKey)
+    if (i >= 0) cursorIndex = i
+    else cursorKey = stops.length ? stops[Math.min(cursorIndex, stops.length - 1)] : ""
   }
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -232,7 +254,7 @@ Panel {
   // "Scanning…" ends when the daily section in report.json is newer than the click.
   property real scanStarted: 0
   function checkNow() {
-    if (runner.running || root.checking) return
+    if (root.needsSetup || runner.running || root.checking) return
     root.checking = true
     root.scanStarted = Date.now() / 1000
     scanGuard.restart()
@@ -257,6 +279,7 @@ Panel {
   // Detached (stock Util.execArgv): a window left open must not block the next launch
   // or close when the shell restarts.
   function runSetup() {
+    root.setupStarted = true
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", "bash " + Util.shellQuote(root.setupScript)])
   }
   function openReport() {
@@ -267,11 +290,14 @@ Panel {
     for (var i = 0; i < findings.length; i++) if (findings[i].id === id) return findings[i]
     return null
   }
-  function moveCursor(d) {
+  // Tab wraps from the last control to the first (and back); the arrows stop at the ends.
+  function moveCursor(d, wrap) {
     var s = root.stops
     if (!s.length) return
     var i = s.indexOf(root.cursorKey)
-    i = i < 0 ? (d > 0 ? 0 : s.length - 1) : Math.max(0, Math.min(s.length - 1, i + d))
+    if (i < 0) i = d > 0 ? 0 : s.length - 1
+    else if (wrap) i = (i + d + s.length) % s.length
+    else i = Math.max(0, Math.min(s.length - 1, i + d))
     root.cursorKey = s[i]
   }
   function activateCursor() {
@@ -284,7 +310,8 @@ Panel {
       var g = root.findings.concat(root.reclaim).filter(function(x) { return x.key === rest })[0]
       root.hide(rest, g ? (g.title || g.what) : rest)
     } else if (kind === "fold") {
-      root.toggleOpen(rest)
+      if (rest === "usage") root.openReport()  // the report lists the unused programs by name
+      else root.toggleOpen(rest)
     } else if (kind === "pick") {
       root.togglePick(rest)
     } else if (kind === "unhide") {
@@ -301,6 +328,8 @@ Panel {
       root.checkNow()
     } else if (rest === "report") {
       root.openReport()
+    } else if (rest === "setup") {
+      root.runSetup()
     }
   }
   function hideCursor() {
@@ -313,10 +342,13 @@ Panel {
   }
   function reveal(item) {
     if (!item || !flick) return
+    for (var q = item; q && q !== column; q = q.parent) {}
+    if (!q) return  // a footer button: always in view
     var p = item.mapToItem(column, 0, 0)
+    var top = Math.max(0, flick.contentHeight - flick.height)
     if (p.y < flick.contentY) flick.contentY = Math.max(0, p.y - Style.space(4))
     else if (p.y + item.height > flick.contentY + flick.height)
-      flick.contentY = p.y + item.height - flick.height + Style.space(4)
+      flick.contentY = Math.min(top, p.y + item.height - flick.height + Style.space(4))
   }
 
   onOpenedChanged: if (!opened) {
@@ -403,9 +435,11 @@ Panel {
     bar: root.bar
     text: root.warnCount > 0 ? "󰃢 " + root.num(root.warnCount) : "󰃢"
     active: root.level === "alert"
-    foreground: root.level === "warn" ? Commons.Color.warning : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
-    dimmed: root.level === "ok" || root.level === "none"
-    tooltipText: root.level === "none" ? strings.t("noReport")
+    foreground: root.level === "warn" || root.reportBroken ? Commons.Color.warning : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
+    dimmed: (root.level === "ok" || root.level === "none") && !root.reportBroken
+    tooltipText: root.reportBroken ? strings.t("broken")
+      : root.needsSetup ? strings.t("notSetUp")
+      : root.level === "none" ? strings.t("noReport")
       : root.warnCount === 0 ? strings.t("tooltipOk")
       : root.warnCount === 1 ? root.plain(root.urgent[0].title)
       : strings.t("tooltipMore").arg(root.plain(root.urgent[0].title)).arg(root.num(root.warnCount - 1))
@@ -536,6 +570,7 @@ Panel {
     property string title: ""
     property string trailing: ""
     property bool foldable: true
+    property bool tappable: foldable
     readonly property bool open: root.isOpen(foldKey)
     readonly property bool hasCursor: root.cursorKey === "fold|" + foldKey
     width: parent ? parent.width : 0
@@ -545,12 +580,12 @@ Panel {
     Rectangle {
       anchors.fill: parent
       radius: Math.min(4, Style.cornerRadius || 0)
-      color: (hover.hovered && fold.foldable) || fold.hasCursor ? root.hoverFill : root.faint
+      color: (hover.hovered && fold.tappable) || fold.hasCursor ? root.hoverFill : root.faint
       border.width: fold.hasCursor ? 1 : 0
       border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
     }
-    HoverHandler { id: hover; cursorShape: fold.foldable ? Qt.PointingHandCursor : Qt.ArrowCursor }
-    TapHandler { enabled: fold.foldable; onTapped: { root.cursorKey = "fold|" + fold.foldKey; root.toggleOpen(fold.foldKey) } }
+    HoverHandler { id: hover; cursorShape: fold.tappable ? Qt.PointingHandCursor : Qt.ArrowCursor }
+    TapHandler { enabled: fold.tappable; onTapped: { root.cursorKey = "fold|" + fold.foldKey; root.activateCursor() } }
 
     Label {
       id: foldIcon
@@ -627,7 +662,7 @@ Panel {
       anchors.fill: parent
       onCloseRequested: root.close()
       onMoveRequested: function(dx, dy) { root.moveCursor(dy !== 0 ? dy : dx) }
-      onTabRequested: function(direction) { root.moveCursor(direction) }
+      onTabRequested: function(direction) { root.moveCursor(direction, true) }
       onActivateRequested: root.activateCursor()
       onDeleteRequested: root.hideCursor()
       onTextKey: function(t) {
@@ -658,7 +693,7 @@ Panel {
               color: Qt.rgba(root.levelTint.r, root.levelTint.g, root.levelTint.b, 0.16)
               Label {
                 anchors.centerIn: parent
-                text: root.needsSetup ? "󰒓" : root.level === "ok" || root.level === "none" ? "󰗠" : (root.level === "alert" ? "󰀨" : "󰃢")
+                text: root.reportBroken ? "󰀨" : root.needsSetup ? "󰒓" : root.level === "ok" || root.level === "none" ? "󰗠" : (root.level === "alert" ? "󰀨" : "󰃢")
                 color: root.levelTint
                 font.pixelSize: Style.font.title
               }
@@ -679,7 +714,10 @@ Panel {
               }
               Label {
                 width: parent.width
-                text: root.needsSetup ? "" : !root.report ? strings.t("firstCheck")
+                visible: text !== ""
+                text: root.reportBroken ? strings.t("brokenHint")
+                  : root.needsSetup ? (root.setupStarted ? strings.t("firstCheck") : "")
+                  : !root.report ? strings.t("firstCheck")
                   : strings.t("checked").arg(root.ago((root.report.times && root.report.times.quick) || root.report.generated))
                 color: root.dim
                 font.pixelSize: Style.font.caption
@@ -964,6 +1002,7 @@ Panel {
             FoldRow {
               visible: !!root.report
               foldKey: "busy"
+              foldable: root.busyHasData
               icon: "󰓅"
               title: strings.t("busiest")
               trailing: root.report && root.report.top_cpu && root.report.top_cpu.length
@@ -1057,6 +1096,7 @@ Panel {
               title: strings.t("unused")
               trailing: root.usageText
               foldable: false
+              tappable: root.unusedCount > 0
             }
 
             FoldRow {
@@ -1173,7 +1213,8 @@ Panel {
             foreground: root.fg
             fontFamily: root.fontFamily
             bordered: true
-            onClicked: root.runSetup()
+            hasCursor: root.cursorKey === "btn|setup"
+            onClicked: { root.cursorKey = "btn|setup"; root.runSetup() }
           }
           Label {
             width: parent.width
@@ -1216,7 +1257,7 @@ Panel {
           Label {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
-            text: strings.t("keys")
+            text: root.needsSetup ? strings.t("keysSetup") : root.undoKey ? strings.t("keysUndo") : strings.t("keys")
             color: root.dim
             font.pixelSize: Style.font.caption
           }
