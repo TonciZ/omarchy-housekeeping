@@ -364,7 +364,7 @@ class NotificationText(unittest.TestCase):
     def test_markup_characters_are_dropped(self):
         hk.STATE.mkdir(parents=True, exist_ok=True)
         (hk.STATE / "notified.json").unlink(missing_ok=True)
-        f = hk.finding("x", "alert", "Load", "<img src=x>&amp; ‮")
+        f = hk.finding("x", "alert", "Load", "<img src=x>&amp; \u202e")
         env = {k: v for k, v in os.environ.items() if k != "HOUSEKEEPING_QUIET"}
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(hk.shutil, "which", return_value="/bin/true"), \
