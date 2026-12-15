@@ -901,8 +901,9 @@ Panel {
                   }
                   Label {
                     id: pickSize
-                    anchors.right: pickDismiss.visible ? pickDismiss.left : parent.right
-                    anchors.rightMargin: pickDismiss.visible ? Style.space(4) : Style.space(10)
+                    // Same right edge on every row, with or without the ×.
+                    anchors.right: parent.right
+                    anchors.rightMargin: Style.space(6) + pickDismiss.width + Style.space(4)
                     anchors.verticalCenter: parent.verticalCenter
                     text: pickRow.modelData.size ? root.human(pickRow.modelData.size) : ""
                     color: pickRow.on ? root.fg : root.dim
