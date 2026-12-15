@@ -230,6 +230,7 @@ Panel {
   function press(key, fid, index, action) {
     if (!action) return
     if (action.kind === "open") { root.openRow(action.target); return }
+    if (action.kind === "log") { root.openLog(action); return }  // read-only: one press
     if (runner.running) return
     if (root.needsConfirm(action.kind) && root.armedKey !== key) {
       root.armedKey = key
@@ -238,6 +239,18 @@ Panel {
     }
     root.armedKey = ""
     root.runTool(["act", fid, String(index)], strings.t("done"))
+  }
+  // The last 300 lines of a service's log in a terminal. The command is built here from the fields,
+  // never taken from report.json as a string, and each word is quoted: the launcher runs it in bash.
+  function openLog(a) {
+    if (!a || !a.unit || ["user", "system", "tag"].indexOf(a.scope) < 0) return
+    var argv = ["journalctl"]
+    if (a.scope === "user") argv.push("--user")
+    argv.push((a.scope === "tag" ? "--identifier=" : "--unit=") + a.unit)
+    if (a.since === "-10min") argv.push("--since=-10min")
+    argv.push("-n", "300", "-e")
+    Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", argv.map(Util.shellQuote).join(" ")])
+    root.close()
   }
   function hide(key, title) {
     if (runner.running) return

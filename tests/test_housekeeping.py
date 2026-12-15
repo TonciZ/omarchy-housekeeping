@@ -147,6 +147,55 @@ class NoAccounting(unittest.TestCase):
         self.assertFalse(result["accounting"])
 
 
+class OpenLog(unittest.TestCase):
+    """Open log: read-only, built from fields, first on service and log cards."""
+
+    def setUp(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+
+    def test_spam_cards_carry_the_right_scope(self):
+        lines = [{"_SYSTEMD_USER_UNIT": "chatty.service"}, {"_SYSTEMD_UNIT": "loud.service"}, {"SYSLOG_IDENTIFIER": "kernel"}]
+        out = "\n".join(json.dumps(x) for x in lines * 5)
+
+        def only_journal(name, errors, fn, *args):
+            return fn(*args) if name == "journal" else None
+        cfg = dict(hk.DEFAULTS, journal_lines_per_hour=5)
+        with mock.patch.object(hk, "run", side_effect=lambda cmd, *a: out if cmd[0] == "journalctl" else ""), \
+                mock.patch.object(hk, "guarded", side_effect=only_journal):
+            found = {f["key"]: f["actions"] for f in hk.check_hourly(cfg, [])["findings"]}
+        self.assertEqual(found["spam:chatty.service"], [hk.log_action("chatty.service", "user", "-10min")])
+        self.assertEqual(found["spam:loud.service"][0]["scope"], "system")
+        self.assertEqual(found["spam:kernel"][0]["scope"], "tag")
+        self.assertEqual(found["spam:kernel"][0]["label"], "Open log")
+
+    def test_cpu_card_of_a_service_has_it_first_and_an_app_scope_has_none(self):
+        user = f"/sys/fs/cgroup/user.slice/user-{hk.UID}.slice/user@{hk.UID}.service/app.slice"
+        units = {f"{user}/busy.service": {"usec": 600_000_000, "anon": 0, "name": "busy.service", "system": False},
+                 f"{user}/app-foo-1.scope": {"usec": 600_000_000, "anon": 0, "name": "app-foo-1.scope", "system": False}}
+        prev = {"boot": "B", "mono": hk.time.monotonic() - 600, "units": {p: {"usec": 0} for p in units},
+                "hot": {p: 5 for p in units}}
+        hk.save_json(hk.STATE / "samples.json", prev)
+        with mock.patch.object(hk, "boot_id", return_value="B"), mock.patch.object(hk, "all_procs", return_value={}), \
+                mock.patch.object(hk, "cgroup_units", return_value=units), mock.patch.object(hk, "run", return_value=""):
+            found = {f["key"]: f["actions"] for f in hk.check_quick(dict(hk.DEFAULTS), [])["findings"] if f["key"].startswith("cpu:")}
+        busy = next(v for k, v in found.items() if "busy" in k)
+        self.assertEqual(busy[0], hk.log_action("busy.service", "user"))
+        self.assertEqual(busy[1]["kind"], "stop-unit")
+        scope = next(v for k, v in found.items() if "foo" in k)
+        self.assertFalse(any(a["kind"] == "log" for a in scope))
+        self.assertEqual(hk.unit_log("cron.service", "/sys/fs/cgroup/system.slice/cron.service")[0]["scope"], "system")
+
+    def test_act_on_open_log_starts_nothing_and_keeps_the_card(self):
+        f = hk.finding("failed:user:x.service", "warn", "Services", "x has failed", "", [hk.log_action("x.service", "user")])
+        hk.save_json(hk.STATE / "report.json", {"findings": [f]})
+        with mock.patch.object(hk.subprocess, "run") as run, mock.patch.object(hk.subprocess, "Popen") as popen, \
+                mock.patch.object(hk, "remove_finding") as remove:
+            hk.act(f["id"], 0)
+        run.assert_not_called()
+        popen.assert_not_called()
+        remove.assert_not_called()
+
+
 class HiddenList(unittest.TestCase):
     """The Hidden fold's two buttons: forget the list, and ask the agent about it."""
 

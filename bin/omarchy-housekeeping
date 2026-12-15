@@ -243,6 +243,18 @@ def finding(key, level, section, title, detail="", actions=None, ref=None, resou
             "ignorable": not key.startswith(NO_IGNORE)}
 
 
+def log_action(unit, scope, since=None):
+    """"Open log" on a card: the widget builds the journalctl command from these fields itself."""
+    return {"kind": "log", "unit": str(unit), "scope": scope, "since": since, "label": "Open log"}
+
+
+def unit_log(name, path):
+    """Open log only for a service: an app's .scope log is unrelated noise."""
+    if not name.endswith(".service"):
+        return []
+    return [log_action(name, "user" if "/user.slice/" in path else "system")]
+
+
 def read(path):
     try:
         with open(path, errors="replace") as f:
@@ -430,7 +442,7 @@ def check_quick(cfg, errors):
                 if new_hot[path] >= cfg["hot_samples"]:
                     p = busiest(path)
                     level = "alert" if pct >= cfg["cpu_alert_pct"] else "warn"
-                    actions, who = [], ""
+                    actions, who = unit_log(u["name"], path), ""
                     if p:
                         exe = exe_name(p["pid"])
                         who = f" Busiest: {p['comm']} (PID {p['pid']}{', ' + exe if exe and exe != p['comm'] else ''})."
@@ -447,7 +459,7 @@ def check_quick(cfg, errors):
                         ref=u["name"], resource="cpu"))
         if u["anon"] >= cfg["unit_anon_warn_gb"] * GB and label not in quiet:
             findings.append(finding(f"mem:{label}", "warn", "Load", f"{label} holds {human(u['anon'])} of RAM",
-                                    "", ref=u["name"], resource="ram"))
+                                    "", unit_log(u["name"], path), ref=u["name"], resource="ram"))
 
     # Leak detector: one RAM sample per unit per hour; only consecutive hours count.
     history = prev.get("anon_hist", {})
@@ -469,7 +481,7 @@ def check_quick(cfg, errors):
             label = units[path]["label"]
             findings.append(finding(f"leak:{label}", "warn", "Load", f"{label} keeps growing in RAM",
                                     f"+{human(growth)} in {window} hours, now {human(span[-1][1])}. Probably a memory leak; restarting it frees the RAM.",
-                                    ref=units[path]["name"], resource="ram"))
+                                    unit_log(units[path]["name"], path), ref=units[path]["name"], resource="ram"))
 
     def psi(kind):
         m = re.search(r"some avg10=[\d.]+ avg60=[\d.]+ avg300=([\d.]+)", read(f"/proc/pressure/{kind}"))
@@ -528,10 +540,11 @@ def check_quick(cfg, errors):
                     stop = [{"kind": "stop-unit", "unit": uid, "label": "Stop service"}] if user and not critical(uid) else []
                     findings.append(finding(f"loop:{key}", "warn", "Services", f"{pretty_unit(uid)} keeps restarting",
                                             f"{n - before} restarts in {max(interval, 0) / 60:.0f} minutes. Details: journalctl {'--user ' if user else ''}-u {uid}",
-                                            stop))
+                                            [log_action(uid, scope[2:])] + stop))
                 if kv.get("ActiveState") == "failed":
                     findings.append(finding(f"failed:{key}", "warn", "Services", f"{pretty_unit(uid)} has failed",
-                                            f"Details: journalctl {'--user ' if user else ''}-u {uid}"))
+                                            f"Details: journalctl {'--user ' if user else ''}-u {uid}",
+                                            [log_action(uid, scope[2:])]))
 
     du = shutil.disk_usage("/")
     pct = du.used * 100 / du.total
@@ -899,7 +912,8 @@ def check_hourly(cfg, errors):
             counts[k] = counts.get(k, 0) + 1
             hows[k] = how
         return [finding(f"spam:{k}", "warn", "Logs", f"{pretty_unit(k)} writes {n} log lines an hour",
-                        f"About {n / 3600:.1f} a second, which pushes older logs out. Details: journalctl --since=-10min {hows[k]} {shlex.quote(k)}")
+                        f"About {n / 3600:.1f} a second, which pushes older logs out. Details: journalctl --since=-10min {hows[k]} {shlex.quote(k)}",
+                        [log_action(k, {"--user -u": "user", "-u": "system", "-t": "tag"}[hows[k]], "-10min")])
                 for k, n in counts.items() if n >= cfg["journal_lines_per_hour"]]
     findings += guarded("journal", errors, journal) or []
     findings += guarded("ports", errors, check_ports, cfg) or []
@@ -1199,7 +1213,8 @@ def build_report(cfg):
         awake = time.monotonic() - data["mono"] if data.get("boot") == boot and data.get("mono") is not None else age
         if awake > 3 * PERIODS[name] and up > 3 * PERIODS[name] + 1800:
             findings.append(finding(f"stale:{name}", "warn", "Housekeeping", f"The {name} check stopped running",
-                                    f"Last run {dur(age)} ago. Details: journalctl --user -u omarchy-housekeeping-{name}"))
+                                    f"Last run {dur(age)} ago. Details: journalctl --user -u omarchy-housekeeping-{name}",
+                                    [log_action(f"omarchy-housekeeping-{name}.service", "user")]))
     if CONFIG_ERROR:
         findings.append(finding("error:config", "warn", "Housekeeping", "Settings file can't be read",
                                 f"{tilde(CONFIG / 'config.json')}: {CONFIG_ERROR[0]}. Using defaults; Ignore is paused until it is fixed."))
@@ -1464,8 +1479,8 @@ def act(fid, index):
             save_json(STATE / "known.json", known)
             build_report(config())
         return
-    elif kind == "open":
-        return  # handled by the widget (opens a row)
+    elif kind in ("open", "log"):
+        return  # handled by the widget (opens a row, or the log in a terminal)
     else:
         sys.exit("unknown action")
     if f:

@@ -97,6 +97,9 @@ that asks for your password. Afterwards the panel shows how much was freed. Fold
   you press twice.
 - **Stop** checks the process again before acting (start time and owner, through a
   pidfd), and never offers to stop the desktop, sound or the bar.
+- Cards about a service have **Open log**, which shows its last 300 log lines in a terminal
+  (one press, it only reads). A user outside the `wheel` or `systemd-journal` group sees only
+  their own services' logs there.
 - **Hiding** a finding (×) can be undone right away or later from the Hidden row. Findings
   about startup changes and unknown programs can't be hidden, only accepted, since
   hiding is how a malicious program would silence the check.
