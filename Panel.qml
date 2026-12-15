@@ -935,7 +935,7 @@ Panel {
                   height: Math.max(Style.space(36), pickText.implicitHeight + Style.space(12))
                   radius: Math.min(4, Style.cornerRadius || 0)
                   color: pickHover.hovered || hasCursor ? root.hoverFill : root.faint
-                  CursorRing { visible: pickRow.hasCursor }
+                  CursorRing { visible: pickRow.hasCursor && pickRow.canTick }  // else the × carries it, as on cards
                   onHasCursorChanged: if (hasCursor) root.reveal(pickRow)
                   HoverHandler { id: pickHover; cursorShape: pickRow.canTick ? Qt.PointingHandCursor : Qt.ArrowCursor }
                   TapHandler { enabled: !runner.running && pickRow.canTick; onTapped: { root.cursorKey = pickRow.key; root.togglePick(pickRow.modelData.key) } }
