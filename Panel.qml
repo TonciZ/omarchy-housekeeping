@@ -177,6 +177,7 @@ Panel {
     return root.picks[x.key] !== undefined ? !!root.picks[x.key] : !!x.pick
   }
   function togglePick(key) {
+    if (runner.running) return
     var x = root.reclaim.filter(function(r) { return r.key === key })[0]
     if (!x || !root.tickable(x)) return
     var p = Object.assign({}, root.picks)
@@ -242,6 +243,7 @@ Panel {
   // Opens a floating terminal that shows the prompt built from the Hidden list. Only there,
   // after reading it, the user sends it to the default agent (omarchy-agent) or copies it.
   function askAgent() {
+    if (runner.running) return
     Util.execArgv(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
                    "--title=Housekeeping", "-e", root.tool, "agent"])
     root.close()
