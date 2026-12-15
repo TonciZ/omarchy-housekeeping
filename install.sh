@@ -14,6 +14,23 @@ mkdir -p "$BIN" "$UNITS"
 ln -sfn "$DIR/bin/omarchy-housekeeping" "$BIN/omarchy-housekeeping"
 install -m644 "$DIR"/systemd/user/omarchy-housekeeping-* "$UNITS/"
 systemctl --user daemon-reload
+
+# The checks start last, so they see the system part's own units as already there, not as new.
+# From a trap, so they also start when the window is closed or Ctrl+C is pressed at the optional question.
+finish() {
+  trap - EXIT HUP INT TERM
+  set +e
+  systemctl --user enable --now omarchy-housekeeping-quick.timer omarchy-housekeeping-hourly.timer \
+    omarchy-housekeeping-daily.timer omarchy-housekeeping-report.path
+  systemctl --user start --no-block omarchy-housekeeping-quick.service omarchy-housekeeping-hourly.service \
+    omarchy-housekeeping-daily.service
+  echo "Done. The first results appear in the widget within a minute or two."
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 echo
 cat <<'TEXT'
 Optional system part (needs sudo). It adds:
@@ -36,10 +53,3 @@ else
   echo "Skipped. Run this installer again any time to add it."
 fi
 echo
-
-# The checks start last, so they see the system part's own units as already there, not as new.
-systemctl --user enable --now omarchy-housekeeping-quick.timer omarchy-housekeeping-hourly.timer \
-  omarchy-housekeeping-daily.timer omarchy-housekeeping-report.path
-systemctl --user start --no-block omarchy-housekeeping-quick.service omarchy-housekeeping-hourly.service \
-  omarchy-housekeeping-daily.service
-echo "Done. The first results appear in the widget within a minute or two."
