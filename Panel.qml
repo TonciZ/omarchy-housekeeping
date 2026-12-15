@@ -272,6 +272,7 @@ Panel {
     scanGuard.restart()
     runner.doneText = ""
     runner.errorText = ""
+    runner.hideKey = ""
     runner.command = ["systemctl", "--user", "start", "--no-block", "omarchy-housekeeping-quick.service",
                       "omarchy-housekeeping-hourly.service", "omarchy-housekeeping-daily.service"]
     runner.running = true
