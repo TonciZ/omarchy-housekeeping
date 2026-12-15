@@ -150,7 +150,8 @@ def locked():
         yield
 
 
-CONFIG_ERROR = []
+CONFIG_ERROR = []  # the whole file is unusable
+BAD_KEYS = []  # single settings with a wrong type
 
 
 def config():
@@ -168,7 +169,7 @@ def config():
         # A wrong type (e.g. "ignore": null) would crash every report rebuild: keep the default.
         for k, v in user.items():
             if k in DEFAULTS and not right_type(v, DEFAULTS[k]):
-                CONFIG_ERROR.append(f"{k}: wrong type")
+                BAD_KEYS.append(k)
             else:
                 cfg[k] = v
     return cfg
@@ -1183,6 +1184,11 @@ def build_report(cfg):
     if CONFIG_ERROR:
         findings.append(finding("error:config", "warn", "Housekeeping", "Settings file can't be read",
                                 f"{tilde(CONFIG / 'config.json')}: {CONFIG_ERROR[0]}. Using defaults; Ignore is paused until it is fixed."))
+    elif BAD_KEYS:
+        bad = ", ".join(dict.fromkeys(BAD_KEYS))
+        findings.append(finding("error:config", "warn", "Housekeeping", "A setting has a wrong value",
+                                f"{tilde(CONFIG / 'config.json')}: wrong value for {bad}, its default is used."
+                                + (" Ignore is paused until it is fixed." if "ignore" in BAD_KEYS else "")))
 
     scan = load_json(ROOT_DIR / "inventory.json", {})
     known = load_json(STATE / "known.json", {})
@@ -1555,6 +1561,8 @@ def set_ignore(key, on):
             cfg = json.loads(path.read_text())
         except ValueError:
             sys.exit(f"{path} can't be read; fix it first so your settings aren't lost")
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("ignore", []), list):
+            sys.exit(f"{path} has a wrong value for ignore; fix it first so your settings aren't lost")
     else:
         cfg = {}
     if on and key.startswith(NO_IGNORE):

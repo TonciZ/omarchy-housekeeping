@@ -240,6 +240,7 @@ class ReportRebuild(unittest.TestCase):
         hk.STATE.mkdir(parents=True, exist_ok=True)
         hk.CONFIG.mkdir(parents=True, exist_ok=True)
         hk.CONFIG_ERROR.clear()
+        hk.BAD_KEYS.clear()
         for f in ("forgotten.json", "ignored.json", "snooze.json", "report.json", "last_clean.json"):
             (hk.STATE / f).unlink(missing_ok=True)
         (hk.CONFIG / "config.json").unlink(missing_ok=True)
@@ -252,6 +253,7 @@ class ReportRebuild(unittest.TestCase):
     def tearDown(self):
         self.uptime.stop()
         hk.CONFIG_ERROR.clear()
+        hk.BAD_KEYS.clear()
 
     def keys(self, report):
         return [f["key"] for f in report["findings"]]
@@ -272,6 +274,7 @@ class ReportRebuild(unittest.TestCase):
     def test_wrong_typed_settings_keep_the_defaults(self):
         for user, key in (({"ignore": None}, "ignore"), (["ab"], None), ({"cpu_warn_pct": True}, "cpu_warn_pct")):
             hk.CONFIG_ERROR.clear()
+            hk.BAD_KEYS.clear()
             (hk.CONFIG / "config.json").write_text(json.dumps(user))
             cfg = hk.config()
             if key:
@@ -283,7 +286,23 @@ class ReportRebuild(unittest.TestCase):
         (hk.CONFIG / "config.json").write_text(json.dumps({"cpu_warn_pct": 70.5, "known_ports": [8080], "mine": 1}))
         cfg = hk.config()
         self.assertEqual((cfg["cpu_warn_pct"], cfg["known_ports"], cfg["mine"]), (70.5, [8080], 1))
-        self.assertEqual(hk.CONFIG_ERROR, [])
+        self.assertEqual((hk.CONFIG_ERROR, hk.BAD_KEYS), ([], []))
+
+    def test_one_wrong_setting_names_it_and_ignore_still_works(self):
+        (hk.CONFIG / "config.json").write_text(json.dumps({"cpu_warn_pct": True, "known_ports": [1]}))
+        card = [f for f in hk.build_report(hk.config())["findings"] if f["key"] == "error:config"][0]
+        self.assertIn("wrong value for cpu_warn_pct", card["detail"])
+        self.assertNotIn("Ignore is paused", card["detail"])
+        hk.set_ignore("cpu:x:warn", True)
+        self.assertEqual(json.loads((hk.CONFIG / "config.json").read_text())["ignore"], ["cpu:x:warn"])
+
+    def test_hiding_with_a_broken_ignore_list_says_fix_it_first(self):
+        for user in ({"ignore": None}, ["ab"]):
+            (hk.CONFIG / "config.json").write_text(json.dumps(user))
+            with self.assertRaises(SystemExit) as e:
+                hk.set_ignore("cpu:x:warn", True)
+            self.assertIn("fix it first", str(e.exception.code))
+            self.assertEqual(json.loads((hk.CONFIG / "config.json").read_text()), user)
 
     def test_hidden_red_cpu_card_hides_the_yellow_one(self):
         warn = hk.finding("cpu:qemu:warn", "warn", "Load", "qemu uses 80% CPU")
