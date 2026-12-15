@@ -116,7 +116,9 @@ Panel {
   // The stops as they were, so when an action removes the cursor's row (a whole card at once)
   // it lands on the next control that is still there, else the nearest one before it.
   property var lastStops: []
-  onCursorKeyChanged: lastStops = stops
+  onCursorKeyChanged: { lastStops = stops; followCursor = true }
+  // False once the user scrolls the list by mouse: a resize then leaves the list where they put it.
+  property bool followCursor: true
   onStopsChanged: {
     var old = lastStops
     lastStops = stops
@@ -805,11 +807,13 @@ Panel {
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           // A status line, the Undo bar or a changed list can push the cursor out of view.
-          onHeightChanged: revealLater.restart()
-          onContentHeightChanged: revealLater.restart()
+          onHeightChanged: if (root.followCursor) revealLater.restart()
+          onContentHeightChanged: if (root.followCursor) revealLater.restart()
+          onMovementStarted: root.followCursor = false
           readonly property bool overflows: flick.contentHeight > flick.height + 1
           QQC.ScrollBar.vertical: QQC.ScrollBar {
             id: flickBar
+            onPressedChanged: if (pressed) root.followCursor = false
             policy: flick.overflows ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
           }
 
