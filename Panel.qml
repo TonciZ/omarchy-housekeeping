@@ -207,9 +207,8 @@ Panel {
   // Opens a floating terminal that shows the prompt built from the Hidden list. Only there,
   // after reading it, the user sends it to the default agent (omarchy-agent) or copies it.
   function askAgent() {
-    opener.command = ["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
-                      "--title=Housekeeping", "-e", root.tool, "agent"]
-    opener.running = true
+    Util.execArgv(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
+                   "--title=Housekeeping", "-e", root.tool, "agent"])
     root.close()
   }
   function unhide(key) {
@@ -243,13 +242,13 @@ Panel {
   // in front, and for "act" the action index at the end.
   function cursorKind(k) { var i = k.indexOf("|"); return i < 0 ? k : k.slice(0, i) }
   function cursorRest(k) { var i = k.indexOf("|"); return i < 0 ? "" : k.slice(i + 1) }
+  // Detached (stock Util.execArgv): a window left open must not block the next launch
+  // or close when the shell restarts.
   function runSetup() {
-    opener.command = ["omarchy-launch-floating-terminal-with-presentation", "bash " + JSON.stringify(root.setupScript)]
-    opener.running = true
+    Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", "bash " + Util.shellQuote(root.setupScript)])
   }
   function openReport() {
-    opener.command = ["xdg-open", root.stateHome + "/omarchy-housekeeping/report.txt"]
-    opener.running = true
+    Util.execArgv(["xdg-open", root.stateHome + "/omarchy-housekeeping/report.txt"])
   }
 
   function findById(id) {
@@ -342,6 +341,7 @@ Panel {
 
   Process {
     id: runner
+    environment: ({ MALLOC_CONF: null })
     property string doneText: ""
     property string errorText: ""
     stderr: SplitParser {
@@ -358,8 +358,6 @@ Panel {
       reportFile.reload()
     }
   }
-
-  Process { id: opener }
 
   // If a check fails or times out, stop saying "Scanning…" after 20 minutes.
   Timer {
