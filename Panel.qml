@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -720,10 +721,16 @@ Panel {
           contentHeight: column.implicitHeight
           clip: true
           boundsBehavior: Flickable.StopAtBounds
+          readonly property bool overflows: flick.contentHeight > flick.height + 1
+          QQC.ScrollBar.vertical: QQC.ScrollBar {
+            id: flickBar
+            policy: flick.overflows ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+          }
 
           Column {
             id: column
-            width: parent.width
+            // Room for the scroll bar, so it never covers a size or a ×.
+            width: flick.width - (flick.overflows ? flickBar.width + Style.space(4) : 0)
             spacing: Style.space(8)
 
             Repeater {
