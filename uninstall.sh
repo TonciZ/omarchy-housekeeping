@@ -12,9 +12,11 @@ rm -f "$UNITS"/omarchy-housekeeping-* "$HOME/.local/bin/omarchy-housekeeping"
 systemctl --user daemon-reload
 echo "Removed the user part."
 
-if [[ -e /usr/local/bin/omarchy-housekeeping-root || -e /etc/systemd/system/omarchy-housekeeping-usage.timer ]]; then
+if [[ -e /usr/local/bin/omarchy-housekeeping-root || -e /etc/systemd/system/omarchy-housekeeping-usage.timer \
+      || -e /etc/systemd/system/omarchy-housekeeping-accounting.service ]]; then
   echo "Removing the system part (needs sudo)..."
   sudo systemctl disable --now omarchy-housekeeping-usage.timer 2>/dev/null
+  sudo systemctl disable --now omarchy-housekeeping-accounting.service 2>/dev/null  # left by versions before 1.0.2
   sudo rm -f /usr/local/bin/omarchy-housekeeping-root /etc/systemd/system/omarchy-housekeeping-*
   sudo rm -rf /var/lib/omarchy-housekeeping
   sudo systemctl daemon-reload
