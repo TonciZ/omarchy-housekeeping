@@ -349,8 +349,16 @@ Panel {
       if (f && f.ignorable) root.hide(f.key, f.title)
     }
   }
+  // Scrolls only once the layout has settled: right after an action a new row can still sit
+  // at the top of the list, and scrolling to it there would jump the list away from the cursor.
+  property Item revealItem: null
   function reveal(item) {
-    if (!item || !flick) return
+    root.revealItem = item
+    revealLater.restart()
+  }
+  function revealNow() {
+    var item = root.revealItem
+    if (!item || !flick || !item.hasCursor) return
     for (var q = item; q && q !== column; q = q.parent) {}
     if (!q) return  // a footer button: always in view
     var p = item.mapToItem(column, 0, 0)
@@ -422,6 +430,7 @@ Panel {
     interval: 20 * 60 * 1000
     onTriggered: if (root.checking) { root.checking = false; root.setStatus(strings.t("scanStuck"), true) }
   }
+  Timer { id: revealLater; interval: 50; onTriggered: root.revealNow() }
   Timer { id: disarm; interval: 4000; onTriggered: root.armedKey = "" }
   Timer { id: statusTimer; interval: 4000; onTriggered: root.status = "" }
   Timer { id: undoTimer; interval: 6000; onTriggered: root.undoKey = "" }
