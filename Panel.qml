@@ -214,6 +214,7 @@ Panel {
     root.clearError()
     runner.doneText = doneText || ""
     runner.errorText = ""
+    runner.hideKey = ""
     runner.command = [root.tool].concat(args)
     runner.running = true
   }
@@ -231,10 +232,9 @@ Panel {
   }
   function hide(key, title) {
     if (runner.running) return
-    root.undoKey = key
-    root.undoTitle = title
-    undoTimer.restart()
     root.runTool(["ignore", key])
+    runner.hideKey = key  // Undo shows only once hiding worked
+    runner.hideTitle = title
   }
   // "Clear hidden": empties the list, the findings stay hidden. Two presses, like the others.
   function forgetHidden() {
@@ -412,6 +412,8 @@ Panel {
     environment: ({ MALLOC_CONF: null })
     property string doneText: ""
     property string errorText: ""
+    property string hideKey: ""
+    property string hideTitle: ""
     stderr: SplitParser {
       onRead: function(line) {
         var d = String(line || "").trim()
@@ -423,6 +425,11 @@ Panel {
       if (exitCode !== 0) root.checking = false
       if (exitCode !== 0) root.setStatus(runner.errorText || strings.t("failed").arg(exitCode), true)
       else if (runner.doneText) root.setStatus(runner.doneText, false)
+      if (exitCode === 0 && runner.hideKey) {
+        root.undoKey = runner.hideKey
+        root.undoTitle = runner.hideTitle
+        undoTimer.restart()
+      }
       reportFile.reload()
     }
   }
