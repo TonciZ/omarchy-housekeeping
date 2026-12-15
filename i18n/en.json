@@ -40,6 +40,8 @@
   "done": "Done",
   "failed": "Failed (code %1)",
   "busiest": "Busiest right now",
+  "biggest": "Biggest folders",
+  "measured": "Measured %1",
   "unused": "Unused programs",
   "usageSoon": "tracking starts today",
   "usageIn": "ready in %1 days",

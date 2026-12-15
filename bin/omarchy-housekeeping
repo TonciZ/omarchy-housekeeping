@@ -3,7 +3,7 @@
 
   omarchy-housekeeping quick        CPU/RAM per app, pressure, leftovers, restart loops, disk (every 10 min)
   omarchy-housekeeping hourly       folder growth, log spam, ports, autostart and startup-file changes
-  omarchy-housekeeping daily        security fixes, big and unfinished files, slow drag, unused programs
+  omarchy-housekeeping daily        security fixes, big and unfinished files, slow drag, unused programs, biggest folders
   omarchy-housekeeping report       merge the section files (and root's files) into report.json
   omarchy-housekeeping act ID [N]   carry out a finding's action after checking it again (the widget)
   omarchy-housekeeping clean KEY..  clean the ticked items of the clean list (the widget's Clean button)
@@ -1055,6 +1055,23 @@ def check_usage(cfg):
     return result
 
 
+def biggest_folders():
+    """The folders in the home folder that really hold the space, one level below the home
+    folder and the usual XDG roots. Real disk use (no -b) and no excludes, so Steam shows."""
+    roots = {str(HOME), str(HOME / ".config"), str(HOME / ".local/share"), str(HOME / ".cache"),
+             str(HOME / ".local/state")}
+    out = run_bytes(["nice", "-n", "19", "ionice", "-c", "3", "du", "-x", "-k", "-0", "--max-depth=3", str(HOME)], 600)
+    sizes = []
+    for rec in out.split(b"\0"):
+        size, _, p = rec.decode(errors="replace").partition("\t")
+        if not size.isdigit() or not p or "\ufffd" in p:
+            continue
+        if os.path.dirname(p) in roots and p not in roots and p != str(HOME / ".local"):
+            sizes.append({"path": p, "size": int(size) * 1024})
+    sizes.sort(key=lambda x: -x["size"])
+    return [x for x in sizes if x["size"] >= 100 * MB][:8]
+
+
 def check_daily(cfg, errors):
     now = time.time()
     findings, partial = [], []
@@ -1124,8 +1141,9 @@ def check_daily(cfg, errors):
         return out
     findings += guarded("slow drag", errors, drag) or []
 
+    space = guarded("biggest folders", errors, biggest_folders) or []
     usage = guarded("usage", errors, check_usage, cfg) or {}
-    return {"findings": findings, "share": share, "usage": usage, "partial": partial}
+    return {"findings": findings, "share": share, "usage": usage, "partial": partial, "space": space}
 
 
 # ---------------------------------------------------------------- report
@@ -1252,6 +1270,8 @@ def build_report(cfg):
         "reclaim_total": sum(x["size"] for x in reclaim if x["pick"] is not None),
         "last_clean": last_clean if last_clean and time.time() - last_clean.get("t", 0) < 900 else None,
         "share": {tilde(p): v for p, v in d.get("share", {}).items()},
+        "space": [{"path": tilde(x["path"]), "dir": x["path"], "size": x["size"]}
+                  for x in d.get("space", []) if os.path.isdir(x["path"])],
         "usage": d.get("usage", {}),
         "times": {s: sections[s].get("t") for s in sections},
     }
@@ -1278,6 +1298,9 @@ def render_text(r):
         lines += ["", "Space you could get back:"]
         lines += [f"  {human(x['size']) if x['size'] else '':>9}  {x['what']}" + (f"  ({x['detail']})" if x.get("detail") else "")
                   for x in r["reclaim"]]
+    if r.get("space"):
+        lines += ["", "Biggest folders in your home (measured daily):"]
+        lines += [f"  {human(x['size']):>9}  {x['path']}" for x in r["space"]]
     if r.get("share"):
         lines += ["", "Biggest app data in ~/.local/share (look before deleting anything here):"]
         lines += [f"  {human(v):>9}  {k}" for k, v in sorted(r["share"].items(), key=lambda kv: -kv[1])[:8]]

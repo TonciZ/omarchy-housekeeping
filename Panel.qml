@@ -74,6 +74,8 @@ Panel {
   }
   readonly property var noteSections: sectionOrder.filter(function(s) { return !!notesBySection[s] })
 
+  // Biggest folders in the home folder, measured by the daily check; report only.
+  readonly property var space: report && report.space ? report.space : []
   readonly property bool busyHasData: !!report && ((report.top_cpu || []).length + (report.top_ram || []).length) > 0
   readonly property int unusedCount: {
     var u = report && report.usage ? report.usage : ({})
@@ -93,6 +95,10 @@ Panel {
     reclaim.forEach(function(r) { s.push((root.tickable(r) ? "pick|" : "hide|") + r.key) })
     if (chosen.length) s.push("btn|clean")
     if (busyHasData) s.push("fold|busy")
+    if (space.length) {
+      s.push("fold|space")
+      if (expanded.space) space.forEach(function(x) { s.push("open|" + x.dir) })
+    }
     noteSections.forEach(function(name) {
       s.push("fold|" + name)
       if (expanded[name]) notesBySection[name].forEach(function(f) {
@@ -297,6 +303,12 @@ Panel {
     root.setupStarted = true
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", "bash " + Util.shellQuote(root.setupScript)])
   }
+  // Shows a Biggest folders row in the file manager; it never deletes anything.
+  function openFolder(dir) {
+    if (String(dir).charAt(0) !== "/") return
+    Util.execArgv(["xdg-open", dir])
+    root.close()
+  }
   function openReport() {
     Util.execArgv(["xdg-open", root.stateHome + "/omarchy-housekeeping/report.txt"])
   }
@@ -330,6 +342,8 @@ Panel {
     } else if (kind === "fold") {
       if (rest === "usage") root.openReport()  // the report lists the unused programs by name
       else root.toggleOpen(rest)
+    } else if (kind === "open") {
+      root.openFolder(rest)
     } else if (kind === "pick") {
       root.togglePick(rest)
     } else if (kind === "unhide") {
@@ -1081,6 +1095,65 @@ Panel {
                   Label { id: busyName; anchors.left: parent.left; width: parent.width - busyValue.implicitWidth - Style.space(8); text: root.plain(modelData.name); font.pixelSize: Style.font.caption }
                   Label { id: busyValue; anchors.right: parent.right; text: modelData.value; color: root.dim; font.pixelSize: Style.font.caption }
                 }
+              }
+            }
+
+            FoldRow {
+              visible: root.space.length > 0
+              foldKey: "space"
+              icon: "󰉋"
+              title: strings.t("biggest")
+              trailing: root.space.length
+                ? root.plain(String(root.space[0].path).split("/").pop()) + " " + root.human(root.space[0].size) : ""
+            }
+            Column {
+              id: spaceList
+              width: parent.width
+              visible: root.isOpen("space") && root.space.length > 0
+              leftPadding: Style.space(28)
+              spacing: Style.space(2)
+              Repeater {
+                model: root.isOpen("space") ? root.space : []
+                delegate: Rectangle {
+                  id: spaceRow
+                  required property var modelData
+                  readonly property string key: "open|" + modelData.dir
+                  readonly property bool hasCursor: root.cursorKey === key
+                  width: column.width - Style.space(28)
+                  height: spacePath.implicitHeight + Style.space(10)
+                  radius: Math.min(4, Style.cornerRadius || 0)
+                  color: spaceHover.hovered || hasCursor ? root.hoverFill : "transparent"
+                  onHasCursorChanged: if (hasCursor) root.reveal(spaceRow)
+                  CursorRing { visible: spaceRow.hasCursor }
+                  HoverHandler { id: spaceHover; cursorShape: Qt.PointingHandCursor }
+                  TapHandler { onTapped: { root.cursorKey = spaceRow.key; root.activateCursor() } }
+                  Label {
+                    id: spacePath
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(6)
+                    anchors.right: spaceSize.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.plain(spaceRow.modelData.path)
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideMiddle
+                  }
+                  Label {
+                    id: spaceSize
+                    anchors.right: parent.right
+                    anchors.rightMargin: Style.space(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.human(spaceRow.modelData.size)
+                    color: root.dim
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+              Label {
+                leftPadding: Style.space(6)
+                text: strings.t("measured").arg(root.ago(root.report && root.report.times ? root.report.times.daily : 0))
+                color: root.dim
+                font.pixelSize: Style.font.caption
               }
             }
 

@@ -356,6 +356,61 @@ class ReportRebuild(unittest.TestCase):
         self.assertIn("two versions", items["pkg"]["detail"])
 
 
+class BiggestFolders(unittest.TestCase):
+    """The daily walk of the home folder: report only, one level below the usual roots."""
+
+    def du(self, rows):
+        return b"".join(f"{kb}\t{p}".encode() + b"\0" for kb, p in rows)
+
+    def test_roots_are_dropped_and_rows_never_contain_each_other(self):
+        h = TMP
+        rows = [(90_000_000, h), (40_000_000, f"{h}/.local"), (30_000_000, f"{h}/.local/share"),
+                (20_000_000, f"{h}/.config"), (70_000_000, f"{h}/.local/share/Steam"),
+                (16_000_000, f"{h}/.local/share/Trash"), (14_000_000, f"{h}/Downloads"),
+                (13_000_000, f"{h}/.config/Claude"), (5_000_000, f"{h}/.local/share/Steam/steamapps"),
+                (9_000_000, f"{h}/odd\nname"), (50, f"{h}/tiny"), (4_000_000, f"{h}/.cache/go-build"),
+                (3_000_000, f"{h}/.local/state/app"), (2_000_000, f"{h}/Music"), (1_000_000, f"{h}/Videos")]
+        with mock.patch.object(hk, "run_bytes", return_value=self.du(rows)) as rb:
+            got = hk.biggest_folders()
+        self.assertIn("-k", rb.call_args[0][0])
+        self.assertNotIn("-b", rb.call_args[0][0])
+        paths = [x["path"] for x in got]
+        self.assertEqual(paths[:4], [f"{h}/.local/share/Steam", f"{h}/.local/share/Trash", f"{h}/Downloads", f"{h}/.config/Claude"])
+        self.assertEqual(len(got), 8)
+        self.assertIn(f"{h}/odd\nname", paths)
+        for gone in (h, f"{h}/.local", f"{h}/.local/share", f"{h}/.config", f"{h}/tiny", f"{h}/.local/share/Steam/steamapps"):
+            self.assertNotIn(gone, paths)
+        self.assertEqual(got[0]["size"], 70_000_000 * 1024)
+        self.assertEqual([x["size"] for x in got], sorted((x["size"] for x in got), reverse=True))
+
+    def test_a_name_that_is_not_text_is_skipped(self):
+        out = b"200000\t" + TMP.encode() + b"/bad\xff\0" + b"300000\t" + TMP.encode() + b"/good\0"
+        with mock.patch.object(hk, "run_bytes", return_value=out):
+            self.assertEqual([x["path"] for x in hk.biggest_folders()], [f"{TMP}/good"])
+
+    def test_report_drops_a_folder_that_is_gone(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+        here = Path(TMP) / "Here"
+        here.mkdir(exist_ok=True)
+        now = hk.time.time()
+        for s in hk.PERIODS:
+            hk.save_json(hk.STATE / f"section-{s}.json", {"findings": [], "t": now})
+        hk.save_json(hk.STATE / "section-daily.json", {"findings": [], "t": now, "space": [
+            {"path": str(here), "size": 5 * hk.GB}, {"path": f"{TMP}/Gone", "size": 4 * hk.GB}]})
+        r = hk.build_report(hk.config())
+        self.assertEqual(r["space"], [{"path": "~/Here", "dir": str(here), "size": 5 * hk.GB}])
+        self.assertIn("Biggest folders in your home", hk.render_text(r))
+
+    def test_old_daily_section_gives_no_list(self):
+        hk.STATE.mkdir(parents=True, exist_ok=True)
+        now = hk.time.time()
+        for s in hk.PERIODS:
+            hk.save_json(hk.STATE / f"section-{s}.json", {"findings": [], "t": now})
+        r = hk.build_report(hk.config())
+        self.assertEqual(r["space"], [])
+        self.assertNotIn("Biggest folders", hk.render_text(r))
+
+
 class Yesterday(unittest.TestCase):
     def test_spring_dst_change_reads_the_right_day(self):
         old = os.environ.get("TZ")

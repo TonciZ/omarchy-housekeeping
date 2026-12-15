@@ -20,6 +20,8 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
   files, SSH keys and scripts in `~/.local/bin` that hide a system command.
 - **Wrong place.** New files or folders straight in your home folder.
 - **Disk.** Disk space, btrfs running out of room for new blocks, big new files.
+- **Biggest folders.** Which folders in your home hold the most space, measured once a day.
+  It only shows and opens them.
 - **Security fixes** waiting to be installed (with `arch-audit`, optional).
 - **Unused programs** after 30 days of watching what runs. It looks every 10 minutes, so a
   command that only runs for a second can be missed: treat the list as suggestions.
@@ -138,7 +140,7 @@ The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-hous
 
 | What | Where |
 |---|---|
-| Findings, samples and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
+| Findings, samples, folder sizes and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
 | Settings | `~/.config/omarchy-housekeeping/config.json` |
 | System part results | `/var/lib/omarchy-housekeeping/` (root and `wheel` only) |
 
