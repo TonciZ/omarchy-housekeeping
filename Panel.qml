@@ -169,7 +169,8 @@ Panel {
   function setStatus(text, bad) {
     root.status = text
     root.statusBad = !!bad
-    statusTimer.restart()
+    // Errors stay until the next message or until the panel closes; only success fades.
+    if (bad) statusTimer.stop(); else statusTimer.restart()
   }
   function runTool(args, doneText) {
     if (runner.running) return
@@ -312,7 +313,11 @@ Panel {
       flick.contentY = p.y + item.height - flick.height + Style.space(4)
   }
 
-  onOpenedChanged: if (!opened) { armedKey = ""; cursorKey = "" }
+  onOpenedChanged: if (!opened) {
+    armedKey = ""
+    cursorKey = ""
+    if (statusBad) { status = ""; statusBad = false }
+  }
 
   readonly property real cpuValue: report && report.cpu_pct !== undefined && report.cpu_pct !== null ? report.cpu_pct : -1
   readonly property real ramValue: report && report.memory && report.memory.total
