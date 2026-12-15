@@ -12,8 +12,7 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
 - **Leftovers.** Dev servers, headless browsers, watchers and loops still running hours
   after the agent or terminal that started them is gone.
 - **Restart loops and failed services**, and zombie processes that don't go away.
-- **Slow drag.** Services that add up to hours of CPU a day, and scripts started
-  thousands of times a day (polling loops).
+- **Slow drag.** Services that add up to hours of CPU a day.
 - **Growth.** Folders in `~/.cache`, `~/.config`, `~/.local/state` and `/tmp` that grow
   fast, and programs that write thousands of log lines an hour.
 - **Network.** New ports that the network can reach.
@@ -38,7 +37,7 @@ The panel takes its colors from your Omarchy theme.
 
 ## Install
 
-Requires Omarchy 4 (tested on 4.5) with its system Python 3 and systemd.
+Requires Omarchy 4 (tested on 4.6.1) with its system Python 3 and systemd.
 
 ```bash
 omarchy plugin add https://github.com/TonciZ/omarchy-housekeeping.git --enable
@@ -54,6 +53,9 @@ The installer needs no password for the main part. It links the checker to
 `~/.local/bin/omarchy-housekeeping` and starts four systemd user units (every 10
 minutes, hourly, daily, and one that refreshes the panel). The first results show up
 within a minute or two.
+
+After `omarchy plugin update`, run `install.sh` again so the copied timers and the root part
+are refreshed.
 
 ### The optional system part (asks for sudo)
 
@@ -108,7 +110,7 @@ that asks for your password. Afterwards the panel shows how much was freed. Fold
   dismissed.
 - Ports, startup files and home-folder entries that exist when you install it count as
   known. Only what changes afterwards is reported.
-- Nothing goes over the network.
+- Nothing is sent anywhere. With `arch-audit` installed, the daily check downloads Arch's security list.
 
 ## Settings
 
@@ -151,6 +153,9 @@ omarchy plugin remove io.github.tonciz.housekeeping
 
 The uninstaller stops the timers and removes the system part if it is there (asks for
 sudo). It keeps your findings and settings. Add `--purge` to delete them too.
+
+If the plugin folder is already gone, stop the timers with:
+`systemctl --user disable --now omarchy-housekeeping-{quick,hourly,daily}.timer omarchy-housekeeping-report.path`
 
 ## Requirements
 
