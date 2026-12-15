@@ -323,7 +323,7 @@ class ReportRebuild(unittest.TestCase):
         hourly = {"cache": {str(cache): 500 * hk.MB}, "reclaim_extra": {"pkg_cache": 400 * hk.MB}}
         items = {x["key"]: x for x in hk.clean_list(dict(hk.DEFAULTS), hourly, {}, {})}
         self.assertEqual(items["cache:shown"]["detail"], "~/cache/shown")
-        self.assertIn("two newest versions", items["pkg"]["detail"])
+        self.assertIn("two versions", items["pkg"]["detail"])
 
 
 class Yesterday(unittest.TestCase):

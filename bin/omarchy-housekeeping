@@ -1136,7 +1136,7 @@ def clean_list(cfg, h, d, scan):
     out = []
     extra = h.get("reclaim_extra", {})
     if extra.get("pkg_cache", 0) > 300 * MB:
-        out.append({"key": "pkg", "what": "Old package versions", "detail": "Keeps the two newest versions of each, for downgrades",
+        out.append({"key": "pkg", "what": "Old package versions", "detail": "Keeps two versions of each for downgrades",
                     "size": extra["pkg_cache"], "sudo": True, "pick": True})
     for p, size in sorted(h.get("cache", {}).items(), key=lambda kv: -kv[1])[:6]:
         if size >= cfg["cache_dir_offer_mb"] * MB and os.path.isdir(p):
