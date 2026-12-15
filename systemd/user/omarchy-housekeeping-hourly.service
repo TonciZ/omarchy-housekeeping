@@ -1,5 +1,6 @@
 [Unit]
 Description=Housekeeping: hourly check (report only, never deletes)
+ConditionPathExists=%h/.local/bin/omarchy-housekeeping
 
 [Service]
 Type=oneshot
