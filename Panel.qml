@@ -197,11 +197,13 @@ Panel {
   function setStatus(text, bad) {
     root.status = text
     root.statusBad = !!bad
-    // Errors stay until the next message or until the panel closes; only success fades.
+    // Errors stay until the next action or until the panel closes; only success fades.
     if (bad) statusTimer.stop(); else statusTimer.restart()
   }
+  function clearError() { if (root.statusBad) { root.status = ""; root.statusBad = false } }
   function runTool(args, doneText) {
     if (runner.running) return
+    root.clearError()
     runner.doneText = doneText || ""
     runner.errorText = ""
     runner.command = [root.tool].concat(args)
@@ -255,6 +257,7 @@ Panel {
   property real scanStarted: 0
   function checkNow() {
     if (root.needsSetup || runner.running || root.checking) return
+    root.clearError()
     root.checking = true
     root.scanStarted = Date.now() / 1000
     scanGuard.restart()
