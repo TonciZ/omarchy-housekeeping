@@ -110,14 +110,18 @@ Panel {
     s.push("btn|check", "btn|report")
     return s.filter(function(k, i) { return s.indexOf(k) === i })
   }
-  // Where the cursor was, so it lands on a neighbour when an action removes its row.
-  property int cursorIndex: 0
-  onCursorKeyChanged: { var i = stops.indexOf(cursorKey); if (i >= 0) cursorIndex = i }
+  // The stops as they were, so when an action removes the cursor's row (a whole card at once)
+  // it lands on the next control that is still there, else the nearest one before it.
+  property var lastStops: []
+  onCursorKeyChanged: lastStops = stops
   onStopsChanged: {
-    if (cursorKey === "") return
-    var i = stops.indexOf(cursorKey)
-    if (i >= 0) cursorIndex = i
-    else cursorKey = stops.length ? stops[Math.min(cursorIndex, stops.length - 1)] : ""
+    var old = lastStops
+    lastStops = stops
+    if (cursorKey === "" || stops.indexOf(cursorKey) >= 0) return
+    var i = old.indexOf(cursorKey), k
+    for (k = i + 1; i >= 0 && k < old.length; k++) if (stops.indexOf(old[k]) >= 0) { cursorKey = old[k]; return }
+    for (k = i - 1; k >= 0; k--) if (stops.indexOf(old[k]) >= 0) { cursorKey = old[k]; return }
+    cursorKey = stops.length ? stops[0] : ""
   }
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
