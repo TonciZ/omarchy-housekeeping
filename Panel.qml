@@ -90,6 +90,7 @@ Panel {
     var s = []
     urgent.forEach(function(f) {
       (f.actions || []).forEach(function(a, i) { s.push("act|" + f.id + "|" + i) })
+      if (report.agent && f.ask) s.push("ask|" + f.id)
       if (f.ignorable) s.push("hide|" + f.key)
     })
     reclaim.forEach(function(r) { s.push((root.tickable(r) ? "pick|" : "hide|") + r.key) })
@@ -255,12 +256,13 @@ Panel {
     root.armedKey = ""
     root.runTool(["forget-hidden"], strings.t("hiddenCleared"))
   }
-  // Opens a floating terminal that shows the prompt built from the Hidden list. Only there,
-  // after reading it, the user sends it to the default agent (omarchy-agent) or copies it.
-  function askAgent() {
+  // Opens a floating terminal that shows the prompt built from the Hidden list, or from one card
+  // (its hex "ask" token). Only there, after reading it, the user sends it to the default agent
+  // (omarchy-agent) or copies it, so one press here is enough.
+  function askAgent(card) {
     if (runner.running) return
     Util.execArgv(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
-                   "--title=Housekeeping", "-e", root.tool, "agent"])
+                   "--title=Housekeeping", "-e", root.tool, "agent"].concat(card ? ["--card", String(card)] : []))
     root.close()
   }
   function unhide(key) {
@@ -339,6 +341,9 @@ Panel {
     } else if (kind === "hide") {
       var g = root.findings.concat(root.reclaim).filter(function(x) { return x.key === rest })[0]
       root.hide(rest, g ? (g.title || g.what) : rest)
+    } else if (kind === "ask") {
+      var af = root.findById(rest)
+      if (af && af.ask) root.askAgent(af.ask)
     } else if (kind === "fold") {
       if (rest === "usage") root.openReport()  // the report lists the unused programs by name
       else root.toggleOpen(rest)
@@ -367,8 +372,8 @@ Panel {
   function hideCursor() {
     var kind = root.cursorKind(root.cursorKey), rest = root.cursorRest(root.cursorKey)
     if (kind === "hide") root.activateCursor()
-    else if (kind === "act") {
-      var f = root.findById(rest.slice(0, rest.lastIndexOf("|")))
+    else if (kind === "act" || kind === "ask") {
+      var f = root.findById(kind === "ask" ? rest : rest.slice(0, rest.lastIndexOf("|")))
       if (f && f.ignorable) root.hide(f.key, f.title)
     }
   }
@@ -690,7 +695,9 @@ Panel {
     id: actionRow
     property var f: null
     spacing: Style.space(6)
-    visible: !!f && (f.actions || []).length > 0
+    // Ask agent on every warning card (not on info notes), once omarchy-agent is installed.
+    readonly property bool askable: !!(f && f.ask && f.level !== "info" && root.report && root.report.agent)
+    visible: !!f && ((f.actions || []).length > 0 || askable)
     Repeater {
       model: actionRow.f ? actionRow.f.actions : []
       delegate: SmallButton {
@@ -704,6 +711,13 @@ Panel {
         enabled: !runner.running
         onClicked: { root.cursorKey = key; root.press(key, actionRow.f.id, index, modelData) }
       }
+    }
+    SmallButton {
+      visible: actionRow.askable
+      normalText: "󰚩 " + strings.t("askAgent")
+      hasCursor: !!actionRow.f && root.cursorKey === "ask|" + actionRow.f.id
+      enabled: !runner.running
+      onClicked: { root.cursorKey = "ask|" + actionRow.f.id; root.askAgent(actionRow.f.ask) }
     }
   }
 

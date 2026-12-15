@@ -100,8 +100,9 @@ that asks for your password. Afterwards the panel shows how much was freed. Fold
 - **Hiding** a finding (×) can be undone right away or later from the Hidden row. Findings
   about startup changes and unknown programs can't be hidden, only accepted, since
   hiding is how a malicious program would silence the check.
-- **Ask agent** (in the Hidden row) opens a terminal that shows the whole prompt built from
-  the hidden findings (paths, unit names, counts). Nothing is sent until you have read it and
+- **Ask agent** (on a warning card, and in the Hidden row for everything hidden) opens a
+  terminal that shows the whole prompt built from that finding or from the hidden ones (paths,
+  unit names, counts). Nothing is sent until you have read it and
   press **y**, which starts your default coding agent (`omarchy agent`) with it; **c** copies
   it for a manual handoff instead. The agent runs with its usual tools: the prompt asks it to
   change nothing without your yes, but that is a request, not a restriction. Control
