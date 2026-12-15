@@ -751,11 +751,14 @@ Panel {
                   spacing: Style.space(4)
                   Item {
                     width: parent.width
-                    height: Math.max(cardTitle.implicitHeight, cardDismiss.height)
+                    // Long titles wrap to two lines; icon and × stay beside the first one.
+                    readonly property real lineTop: Math.max(0, (cardDismiss.height - cardIcon.implicitHeight) / 2)
+                    height: Math.max(cardTitle.implicitHeight + lineTop, cardDismiss.height)
                     Label {
                       id: cardIcon
                       anchors.left: parent.left
-                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.top: parent.top
+                      anchors.topMargin: parent.lineTop
                       text: card.modelData.level === "alert" ? "󰀨" : (root.sectionIcons[card.modelData.section] || "󰃢")
                       color: root.levelColor(card.modelData.level)
                     }
@@ -765,14 +768,17 @@ Panel {
                       anchors.leftMargin: Style.space(8)
                       anchors.right: cardDismiss.visible ? cardDismiss.left : parent.right
                       anchors.rightMargin: Style.space(6)
-                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.top: parent.top
+                      anchors.topMargin: parent.lineTop
                       text: root.plain(card.modelData.title)
                       font.bold: true
+                      wrapMode: Text.Wrap
+                      maximumLineCount: 2
                     }
                     Dismiss {
                       id: cardDismiss
                       anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.top: parent.top
                       visible: !!card.modelData.ignorable
                       findingKey: String(card.modelData.key)
                       findingTitle: root.plain(card.modelData.title)
@@ -882,6 +888,7 @@ Panel {
                       width: parent.width
                       text: root.plain(pickRow.modelData.what) + (pickRow.modelData.sudo && pickRow.canTick ? "  󰌾" : "")
                       font.pixelSize: Style.font.bodySmall
+                      elide: Text.ElideMiddle
                     }
                     Label {
                       width: parent.width
