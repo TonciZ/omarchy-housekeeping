@@ -455,6 +455,17 @@ Panel {
     elide: Text.ElideRight
   }
 
+  // The keyboard cursor: one solid ring drawn over a control, the same on every kind.
+  // Full foreground alpha for at least 3:1 against the panel; it covers the control's edge, so nothing moves.
+  component CursorRing: Rectangle {
+    anchors.fill: parent
+    z: 10
+    color: "transparent"
+    radius: parent ? parent.radius : 0
+    border.width: 2
+    border.color: root.fg
+  }
+
   // A button that keeps its width when it turns into "Stop it?" and back.
   component SmallButton: Button {
     id: sb
@@ -472,6 +483,7 @@ Panel {
     TextMetrics { id: tmA; font.family: sb.fontFamily; font.pixelSize: sb.fontSize; text: sb.normalText }
     TextMetrics { id: tmB; font.family: sb.fontFamily; font.pixelSize: sb.fontSize; text: sb.armedText }
     onHasCursorChanged: if (hasCursor) root.reveal(sb)
+    CursorRing { visible: sb.hasCursor }
   }
 
   // The small × that hides a finding (undo appears for a few seconds, and Hidden lists it).
@@ -485,6 +497,7 @@ Panel {
     radius: Math.min(4, Style.cornerRadius || 0)
     color: dismissHover.hovered || hasCursor ? root.hoverFill : "transparent"
     onHasCursorChanged: if (hasCursor) root.reveal(dismiss)
+    CursorRing { visible: dismiss.hasCursor }
     Text {
       anchors.centerIn: parent
       textFormat: Text.PlainText
@@ -581,8 +594,7 @@ Panel {
       anchors.fill: parent
       radius: Math.min(4, Style.cornerRadius || 0)
       color: (hover.hovered && fold.tappable) || fold.hasCursor ? root.hoverFill : root.faint
-      border.width: fold.hasCursor ? 1 : 0
-      border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
+      CursorRing { visible: fold.hasCursor }
     }
     HoverHandler { id: hover; cursorShape: fold.tappable ? Qt.PointingHandCursor : Qt.ArrowCursor }
     TapHandler { enabled: fold.tappable; onTapped: { root.cursorKey = "fold|" + fold.foldKey; root.activateCursor() } }
@@ -911,8 +923,7 @@ Panel {
                   height: Math.max(Style.space(36), pickText.implicitHeight + Style.space(12))
                   radius: Math.min(4, Style.cornerRadius || 0)
                   color: pickHover.hovered || hasCursor ? root.hoverFill : root.faint
-                  border.width: hasCursor ? 1 : 0
-                  border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
+                  CursorRing { visible: pickRow.hasCursor }
                   onHasCursorChanged: if (hasCursor) root.reveal(pickRow)
                   HoverHandler { id: pickHover; cursorShape: pickRow.canTick ? Qt.PointingHandCursor : Qt.ArrowCursor }
                   TapHandler { enabled: !runner.running && pickRow.canTick; onTapped: { root.cursorKey = pickRow.key; root.togglePick(pickRow.modelData.key) } }
@@ -986,6 +997,7 @@ Panel {
                 fontFamily: root.fontFamily
                 bordered: true
                 hasCursor: root.cursorKey === "btn|clean"
+                CursorRing { visible: parent.hasCursor }
                 enabled: root.chosen.length > 0 && !runner.running
                 onClicked: { root.cursorKey = "btn|clean"; root.cleanNow() }
               }
@@ -1214,6 +1226,7 @@ Panel {
             fontFamily: root.fontFamily
             bordered: true
             hasCursor: root.cursorKey === "btn|setup"
+            CursorRing { visible: parent.hasCursor }
             onClicked: { root.cursorKey = "btn|setup"; root.runSetup() }
           }
           Label {
@@ -1238,6 +1251,7 @@ Panel {
               fontFamily: root.fontFamily
               bordered: true
               hasCursor: root.cursorKey === "btn|check"
+              CursorRing { visible: parent.hasCursor }
               enabled: !runner.running && !root.checking
               onClicked: root.checkNow()
             }
@@ -1250,6 +1264,7 @@ Panel {
               fontFamily: root.fontFamily
               bordered: true
               hasCursor: root.cursorKey === "btn|report"
+              CursorRing { visible: parent.hasCursor }
               onClicked: root.openReport()
             }
           }
