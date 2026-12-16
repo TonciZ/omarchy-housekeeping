@@ -6,7 +6,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Bar broom + the panel where things are decided: accept, ask the agent, or ignore for now.
+// Bar icon + the panel where things are decided: accept, ask the agent, or ignore for now.
 // Everything else (details, the log, clean up, what is busy) is in the window, Details.qml.
 // The checks run in systemd timers (~/.local/bin/omarchy-housekeeping); this file only reads
 // report.json and starts actions.
@@ -57,6 +57,14 @@ Panel {
   readonly property int warnCount: urgent.length
   readonly property string level: report ? String(report.level) : "none"
 
+  // The face on the icon, in the bar and in the panel: "ok" smiles, "warn" looks at you,
+  // "alert" is angry, "asleep" has its eyes closed.
+  readonly property string mood: {
+    if (reportBroken) return "warn"  // it can't tell, so it must not smile
+    if (level === "none") return "asleep"  // not set up, or no check has finished yet
+    return level === "alert" || level === "warn" ? level : "ok"
+  }
+
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   // Faded foreground rather than darker, so it reads on light themes too.
   readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.62)
@@ -70,7 +78,7 @@ Panel {
   readonly property var sectionOrder: ["Load", "Left running", "Services", "Disk", "Logs", "Network", "Autostart", "Security", "Housekeeping"]
   readonly property var sectionIcons: ({
     "Load": "󰓅", "Left running": "󰊠", "Services": "󱑠", "Disk": "󰋊", "Logs": "󰪷",
-    "Network": "󰌗", "Autostart": "󱓞", "Security": "󰕥", "Housekeeping": "󰃢"
+    "Network": "󰌗", "Autostart": "󱓞", "Security": "󰕥", "Housekeeping": "󱦡"
   })
   // Every place the keyboard cursor can stop, in reading order: each one is a visible
   // control that does something, so Tab and the arrows reach every button.
@@ -477,7 +485,13 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.warnCount > 0 ? "󰃢 " + root.num(root.warnCount) : "󰃢"
+    // The icon is drawn, not a letter, so the button's own label stays hidden behind it.
+    text: root.warnCount > 0 ? root.num(root.warnCount) : " "
+    labelVisible: false
+    readonly property real along: root.warnCount > 0 ? (vertical ? face.implicitHeight : face.implicitWidth)
+      + 2 * (vertical ? scaledVerticalPadding : scaledHorizontalMargin) : Style.bar.iconSlot
+    fixedWidth: vertical ? -1 : along
+    fixedHeight: vertical ? along : -1
     active: root.level === "alert"
     foreground: root.level === "warn" || root.reportBroken ? Commons.Color.warning : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
     dimmed: (root.level === "ok" || root.level === "none") && !root.reportBroken
@@ -488,6 +502,29 @@ Panel {
       : root.warnCount === 1 ? root.plain(root.urgent[0].title)
       : strings.t("tooltipMore").arg(root.plain(root.urgent[0].title)).arg(root.num(root.warnCount - 1))
     onPressed: function() { root.toggle() }
+
+    Grid {
+      id: face
+      readonly property color ink: button.active ? button.activeColor : button.foreground
+      x: Math.round((button.width - width) / 2)
+      y: Math.round((button.height - height) / 2)
+      columns: button.vertical ? 1 : 2
+      spacing: Style.space(4)
+      scale: button.pressScale
+      horizontalItemAlignment: Grid.AlignHCenter
+      verticalItemAlignment: Grid.AlignVCenter
+      // A little larger than a letter icon: below 16 pixels the eyes blur.
+      Vacuum { width: Math.round(Style.bar.iconSize * 1.25); height: width; color: face.ink; mood: root.mood }
+      Text {
+        visible: root.warnCount > 0
+        textFormat: Text.PlainText
+        text: root.num(root.warnCount)
+        color: face.ink
+        font.family: button.fontFamily
+        font.pixelSize: button.fontSize
+        renderType: Text.NativeRendering
+      }
+    }
   }
 
   component Label: Text {
@@ -731,11 +768,12 @@ Panel {
               height: width
               radius: width / 2
               color: Qt.rgba(root.levelTint.r, root.levelTint.g, root.levelTint.b, 0.16)
-              Label {
+              Vacuum {
                 anchors.centerIn: parent
-                text: root.reportBroken ? "󰀨" : root.needsSetup ? "󰒓" : root.level === "ok" || root.level === "none" ? "󰗠" : (root.level === "alert" ? "󰀨" : "󰃢")
+                width: Style.space(24)
+                height: width
                 color: root.levelTint
-                font.pixelSize: Style.font.title
+                mood: root.mood
               }
             }
             Column {
@@ -854,7 +892,7 @@ Panel {
                       anchors.left: parent.left
                       anchors.top: parent.top
                       anchors.topMargin: parent.lineTop
-                      text: card.modelData.level === "alert" ? "󰀨" : (root.sectionIcons[card.modelData.section] || "󰃢")
+                      text: card.modelData.level === "alert" ? "󰀨" : (root.sectionIcons[card.modelData.section] || "󱦡")
                       color: root.levelColor(card.modelData.level)
                     }
                     Label {
@@ -990,7 +1028,7 @@ Panel {
             LinkRow {
               visible: root.reclaim.length > 0
               key: "row|clean"
-              icon: "󰃢"
+              icon: "󱦡"
               title: strings.t("cleanTitle")
               trailing: root.report && root.report.reclaim_total ? strings.t("canFree").arg(root.human(root.report.reclaim_total)) : ""
             }

@@ -2,7 +2,7 @@
 
 <img src="preview.png" width="436" alt="Housekeeping: the panel with CPU, RAM and disk rings and numbered cards, each with Accept and Ask agent buttons">
 
-A broom in the Omarchy bar that watches for what silently slows your machine down,
+A vacuum cleaner with a face in the Omarchy bar that watches for what silently slows your machine down,
 and cleans up on one click.
 
 It was made for a desktop where coding agents and many small scripts run on their own.
@@ -26,8 +26,8 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
 - **Unused programs** after 30 days of watching what runs. It looks every 10 minutes, so a
   command that only runs for a second can be missed: treat the list as suggestions.
 
-The broom is plain when all is well, yellow or red when something needs you, with a
-count. Click it for the panel.
+The vacuum is plain when all is well, yellow or red when something needs you, with a
+count, and its face changes too. Click it for the panel.
 
 ## Deciding
 
@@ -63,7 +63,7 @@ Requires Omarchy 4 (tested on 4.6.1) with its system Python 3 and systemd.
 omarchy plugin add https://github.com/TonciZ/omarchy-housekeeping.git --enable
 ```
 
-Then click the broom and press **Set up**, or run the installer yourself:
+Then click the vacuum and press **Set up**, or run the installer yourself:
 
 ```bash
 bash ~/.config/omarchy/plugins/io.github.tonciz.housekeeping/install.sh

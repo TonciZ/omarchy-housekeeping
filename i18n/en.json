@@ -1,7 +1,7 @@
 {
   "noReport": "No report yet",
   "broken": "Report can't be read",
-  "brokenHint": "Press Report for the last text report",
+  "brokenHint": "Details, System tab has the last text report",
   "firstCheck": "The first check runs within 10 minutes",
   "allClear": "All good",
   "issues": {

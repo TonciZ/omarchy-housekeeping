@@ -10,7 +10,7 @@
   "entryPoints": { "barWidget": "Panel.qml" },
   "barWidget": {
     "displayName": "Housekeeping",
-    "description": "A broom that turns yellow or red when something needs you. Click to accept, ask your agent or ignore; a window has the details, the log and clean up.",
+    "description": "A vacuum cleaner with a face that turns yellow or red when something needs you. Click to accept, ask your agent or ignore; a window has the details, the log and clean up.",
     "category": "Status",
     "aliases": ["cleanup", "system-check", "runaway"],
     "allowMultiple": false,

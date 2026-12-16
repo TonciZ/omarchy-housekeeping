@@ -380,7 +380,7 @@ FloatingWindow {
             spacing: Style.space(6)
             bottomPadding: Style.space(12)
             Head {
-              title: (win.host.sectionIcons[sect.modelData.name] || "󰃢") + "  " + win.host.sectionName(sect.modelData.name)
+              title: (win.host.sectionIcons[sect.modelData.name] || "󱦡") + "  " + win.host.sectionName(sect.modelData.name)
               Btn {
                 visible: win.host.hasAgent && sect.numbers.length > 1
                 label: "󰚩 " + win.host.t("askAll").arg(win.host.num(sect.numbers.length))
@@ -529,7 +529,7 @@ FloatingWindow {
             enabledNow: win.host.chosen.length > 0 && !win.host.busy
             readonly property string amount: win.host.human(win.host.chosenSize)
             label: !win.host.chosen.length ? win.host.t("tickSomething")
-              : "󰃢 " + (win.host.chosenSize > 0 ? win.host.t("cleanSize").arg(amount) : win.host.t("cleanThese"))
+              : "󱦡 " + (win.host.chosenSize > 0 ? win.host.t("cleanSize").arg(amount) : win.host.t("cleanThese"))
             armedLabel: "󰆴 " + (win.host.chosenSize > 0 ? win.host.t("deleteSize").arg(amount) : win.host.t("deleteThese"))
             armKey: "clean"
             onPressed: win.host.cleanNow()

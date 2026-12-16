@@ -1658,7 +1658,7 @@ def notify(report, cfg):
     if len(due) > 5:
         body += f"\n…and {len(due) - 5} more"
     subprocess.Popen(["notify-send", "-a", "Housekeeping", "-u", "critical" if urgent else "normal",
-                      "Housekeeping", body + "\nClick the broom in the bar for details."],
+                      "Housekeeping", body + "\nClick the vacuum in the bar for details."],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
