@@ -1732,6 +1732,23 @@ Full report: {STATE / "report.txt"}
 """
 
 
+def hand_over(argv):
+    """Start argv, which opens a window of its own, and return only once that window is in its
+    own systemd scope. This terminal closes when we return, and closing takes everything still in
+    its scope with it: exec'ing the launcher here killed the agent's window before it appeared.
+    Returns the launcher's exit code if it ended by itself, else None."""
+    def scope(pid):
+        return read(f"/proc/{pid}/cgroup")
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+    mine, end = scope("self"), time.monotonic() + 15
+    while p.poll() is None and time.monotonic() < end:
+        now = scope(p.pid)
+        if now and now != mine:
+            return None
+        time.sleep(0.05)
+    return p.returncode
+
+
 def launch_agent(token=None):
     """The widget opens this in a terminal. Nothing reaches the agent before the user has read
     the whole prompt and answered y; c copies it instead, for a manual handoff."""
@@ -1756,7 +1773,8 @@ def launch_agent(token=None):
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if answer == "y" and can_send:
-        os.execvp("omarchy-agent", ["omarchy-agent", "--pick", "--prompt", prompt])
+        if hand_over(["omarchy-agent", "--pick", "--prompt", prompt]):
+            leave("The agent did not start.")
     elif answer == "c" and can_copy:
         subprocess.run(["wl-copy", "--", prompt], timeout=10)
         print("Copied. Paste it into any agent or chat.")

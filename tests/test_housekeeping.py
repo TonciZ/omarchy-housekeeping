@@ -231,7 +231,7 @@ class HiddenList(unittest.TestCase):
 
     def test_agent_refuses_without_a_terminal(self):
         with mock.patch.object(hk.sys.stdin, "isatty", return_value=False), \
-             mock.patch.object(hk.os, "execvp") as ex, self.assertRaises(SystemExit):
+             mock.patch.object(hk, "hand_over", return_value=None) as ex, self.assertRaises(SystemExit):
             hk.launch_agent()
         ex.assert_not_called()
 
@@ -239,15 +239,42 @@ class HiddenList(unittest.TestCase):
         with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
              mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
              mock.patch("builtins.input", return_value="n"), mock.patch("builtins.print"), \
-             mock.patch.object(hk.os, "execvp") as ex:
+             mock.patch.object(hk, "hand_over", return_value=None) as ex:
             hk.launch_agent()
         ex.assert_not_called()
         with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
              mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
              mock.patch("builtins.input", return_value="y"), mock.patch("builtins.print"), \
-             mock.patch.object(hk.os, "execvp") as ex:
+             mock.patch.object(hk, "hand_over", return_value=None) as ex:
             hk.launch_agent()
-        self.assertEqual(ex.call_args[0][1][:3], ["omarchy-agent", "--pick", "--prompt"])
+        self.assertEqual(ex.call_args[0][0][:3], ["omarchy-agent", "--pick", "--prompt"])
+
+    def test_hand_over_waits_for_the_new_scope(self):
+        seen = iter(["mine", "mine", "mine", "new"])
+        started = []
+        popen = hk.subprocess.Popen
+        with mock.patch.object(hk, "read", side_effect=lambda p: next(seen)), \
+             mock.patch.object(hk.subprocess, "Popen",
+                               side_effect=lambda *a, **k: started.append(popen(*a, **k)) or started[0]):
+            t = hk.time.monotonic()
+            self.assertIsNone(hk.hand_over(["sleep", "5"]))
+        self.assertIsNone(started[0].poll())
+        started[0].kill()
+        started[0].wait()
+        self.assertGreaterEqual(hk.time.monotonic() - t, 0.1)
+        self.assertIsNone(next(seen, None))
+
+    def test_hand_over_reports_a_launcher_that_fails(self):
+        self.assertEqual(hk.hand_over(["false"]), 1)
+        self.assertEqual(hk.hand_over(["true"]), 0)
+
+    def test_agent_that_does_not_start_says_so(self):
+        with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
+             mock.patch("builtins.input", return_value="y"), mock.patch("builtins.print") as out, \
+             mock.patch.object(hk, "hand_over", return_value=1), self.assertRaises(SystemExit):
+            hk.launch_agent()
+        self.assertEqual(out.call_args[0][0], "The agent did not start.")
 
     def test_forget_keeps_them_hidden(self):
         self.assertEqual(len(self.report["hidden"]), 2)
@@ -322,7 +349,7 @@ class AskAboutCard(unittest.TestCase):
         self.assertIsNone(hk.card_prompt("0123456789abcdef"))
         with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
              mock.patch("builtins.input", return_value="y"), mock.patch("builtins.print") as out, \
-             mock.patch.object(hk.os, "execvp") as ex, self.assertRaises(SystemExit):
+             mock.patch.object(hk, "hand_over", return_value=None) as ex, self.assertRaises(SystemExit):
             hk.launch_agent("0123456789abcdef")
         ex.assert_not_called()
         self.assertIn("That card is gone", out.call_args_list[0][0][0])
@@ -333,10 +360,10 @@ class AskAboutCard(unittest.TestCase):
             with mock.patch.object(hk.sys.stdin, "isatty", return_value=True), \
                  mock.patch.object(hk.shutil, "which", return_value="/usr/bin/x"), \
                  mock.patch("builtins.input", return_value=answer), mock.patch("builtins.print"), \
-                 mock.patch.object(hk.os, "execvp") as ex:
+                 mock.patch.object(hk, "hand_over", return_value=None) as ex:
                 hk.main(["omarchy-housekeeping", "agent", "--card", token])
             self.assertEqual(ex.called, sent)
-        self.assertIn("----- finding -----", ex.call_args[0][1][3])
+        self.assertIn("----- finding -----", ex.call_args[0][0][3])
 
     def test_hidden_prompt_is_unchanged(self):
         hk.save_json(hk.CONFIG / "config.json", {"ignore": ["spam:a.service"]})
