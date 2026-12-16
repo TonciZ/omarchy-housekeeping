@@ -6,8 +6,10 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Bar broom + panel for the housekeeping report. The checks run in systemd timers
-// (~/.local/bin/omarchy-housekeeping); this file only reads report.json and starts actions.
+// Bar broom + the panel where things are decided: accept, ask the agent, or ignore for now.
+// Everything else (details, the log, clean up, what is busy) is in the window, Details.qml.
+// The checks run in systemd timers (~/.local/bin/omarchy-housekeeping); this file only reads
+// report.json and starts actions.
 Panel {
   id: root
   moduleName: "io.github.tonciz.housekeeping"
@@ -29,23 +31,26 @@ Panel {
   property bool checking: false
   property string status: ""
   property bool statusBad: false
-  property string undoKey: ""
+  property int undoIssue: 0
   property string undoTitle: ""
   property real now: Date.now() / 1000
-  property var expanded: ({})
   property string cursorKey: ""
   property var picks: ({})
 
   readonly property var findings: report && report.findings ? report.findings : []
   readonly property var urgent: findings.filter(function(f) { return f.level !== "info" })
   readonly property var notes: findings.filter(function(f) { return f.level === "info" })
-  readonly property var hidden: report && report.hidden ? report.hidden : []
+  // The panel holds a few cards; the rest are one row that opens the window.
+  readonly property int maxCards: 4
+  readonly property var cards: urgent.slice(0, maxCards)
+  // Notes the agent has looked at and found fine: one button accepts them together.
+  readonly property var answeredNotes: notes.filter(function(f) { return f.status === "answered" && f.can_accept })
+  readonly property var otherNotes: notes.filter(function(f) { return answeredNotes.indexOf(f) < 0 })
+  readonly property bool hasAgent: !!(report && report.agent)
+  readonly property bool busy: runner.running
   readonly property var reclaim: report && report.reclaim ? report.reclaim : []
   readonly property var chosen: reclaim.filter(function(x) { return root.picked(x) })
   readonly property real chosenSize: chosen.reduce(function(a, x) { return a + Number(x.size || 0) }, 0)
-  // Where the sizes end, and "up to N GB" above them: clear of the × only when a row has one.
-  readonly property real sizeInset: reclaim.some(function(x) { return !root.tickable(x) })
-    ? Style.space(6) + Style.space(22) + Style.space(4) : Style.space(10)
   readonly property bool chosenSudo: chosen.some(function(x) { return !!x.sudo })
   readonly property var lastClean: report && report.last_clean ? report.last_clean : null
   readonly property bool cleanFailed: !!(root.lastClean && root.lastClean.left > 0)
@@ -67,57 +72,23 @@ Panel {
     "Load": "󰓅", "Left running": "󰊠", "Services": "󱑠", "Disk": "󰋊", "Logs": "󰪷",
     "Network": "󰌗", "Autostart": "󱓞", "Security": "󰕥", "Housekeeping": "󰃢"
   })
-  readonly property var notesBySection: {
-    var by = {}
-    notes.forEach(function(f) { (by[f.section] = by[f.section] || []).push(f) })
-    return by
-  }
-  readonly property var noteSections: sectionOrder.filter(function(s) { return !!notesBySection[s] })
-
-  // Biggest folders in the home folder, measured by the daily check; report only.
-  readonly property var space: report && report.space ? report.space : []
-  readonly property bool busyHasData: !!report && ((report.top_cpu || []).length + (report.top_ram || []).length) > 0
-  readonly property int unusedCount: {
-    var u = report && report.usage ? report.usage : ({})
-    if (u.tracked_days === undefined || u.tracked_days < 30) return 0
-    return (u.never || []).length + (u["30"] || []).length + (u["60"] || []).length + (u["90"] || []).length
-  }
-
   // Every place the keyboard cursor can stop, in reading order: each one is a visible
   // control that does something, so Tab and the arrows reach every button.
   readonly property var stops: {
     if (needsSetup) return ["btn|setup"]
     var s = []
-    urgent.forEach(function(f) {
-      (f.actions || []).forEach(function(a, i) { s.push("act|" + f.id + "|" + i) })
-      if (report.agent && f.ask) s.push("ask|" + f.id)
-      if (f.ignorable) s.push("hide|" + f.key)
+    cards.forEach(function(f) {
+      s.push("open|" + f.issue)
+      if (f.can_accept) s.push("accept|" + f.issue)
+      if (hasAgent) s.push("ask|" + f.issue)
+      if (f.can_later) s.push("later|" + f.issue)
     })
-    reclaim.forEach(function(r) { s.push((root.tickable(r) ? "pick|" : "hide|") + r.key) })
-    if (chosen.length) s.push("btn|clean")
-    if (busyHasData) s.push("fold|busy")
-    if (space.length) {
-      s.push("fold|space")
-      if (expanded.space) space.forEach(function(x) { s.push("open|" + x.dir) })
-    }
-    noteSections.forEach(function(name) {
-      s.push("fold|" + name)
-      if (expanded[name]) notesBySection[name].forEach(function(f) {
-        (f.actions || []).forEach(function(a, i) { s.push("act|" + f.id + "|" + i) })
-        if (f.ignorable) s.push("hide|" + f.key)
-      })
-    })
-    if (unusedCount > 0) s.push("fold|usage")
-    if (hidden.length) {
-      s.push("fold|hidden")
-      if (expanded.hidden) {
-        hidden.forEach(function(h) { s.push("unhide|" + h.key) })
-        if (report.agent) s.push("btn|agent")
-        s.push("btn|forget")
-      }
-    }
-    if (undoKey) s.push("undo")
-    s.push("btn|check", "btn|report")
+    if (urgent.length > cards.length) s.push("row|more")
+    if (answeredNotes.length) s.push("btn|answered")
+    if (otherNotes.length) s.push("row|notes")
+    if (reclaim.length) s.push("row|clean")
+    if (undoIssue) s.push("undo")
+    s.push("btn|details", "btn|check")
     return s.filter(function(k, i) { return s.indexOf(k) === i })
   }
   // The stops as they were, so when an action removes the cursor's row (a whole card at once)
@@ -139,6 +110,8 @@ Panel {
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // Control and bidi characters become "?" (as in the agent prompt), so a name can't disguise itself.
+  function t(key) { return strings.t(key) }
+  function tn(key, n) { return strings.tn(key, n) }
   function plain(s) {
     return String(s === undefined || s === null ? "" : s)
       .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "?")
@@ -170,20 +143,15 @@ Panel {
     return l ? root.levelColor(l) : Commons.Color.accent
   }
   function sectionName(s) { return strings.t("section." + s) }
-  function isOpen(k) { return !!root.expanded[k] }
-  function toggleOpen(k) {
-    var e = Object.assign({}, root.expanded)
-    e[k] = !e[k]
-    root.expanded = e
-  }
-  function openRow(k) {
-    var e = Object.assign({}, root.expanded)
-    e[k] = true
-    root.expanded = e
-    root.cursorKey = "fold|" + k
-  }
   function needsConfirm(kind) {
     return kind === "kill" || kind === "stop-unit" || kind === "clear-cache" || kind === "accept-baseline" || kind === "accept-known"
+  }
+  // Where an issue stands, for the line under its text: with the agent, or what the agent said.
+  function noteLine(f) {
+    if (f.status === "asked") return strings.t("askedAgo").arg(root.ago(f.status_t))
+    if (f.status === "answered" || (f.by === "agent" && f.why)) return strings.t("agentSays").arg(root.plain(f.why))
+    if (f.by === "check" && f.why) return root.plain(f.why)
+    return ""
   }
   function confirmLabel(kind) { return strings.t("confirm." + kind) }
   // Ticked or not: the user's choice if they made one, else the item's default.
@@ -223,18 +191,16 @@ Panel {
     root.clearError()
     runner.doneText = doneText || ""
     runner.errorText = ""
-    runner.hideKey = ""
+    runner.undoIssue = 0
     runner.command = [root.tool].concat(args)
     runner.running = true
   }
   function press(key, fid, index, action) {
     if (!action) return
-    if (action.kind === "open") { root.openRow(action.target); return }
     if (action.kind === "log") { root.openLog(action); return }  // read-only: one press
     if (runner.running) return
     if (root.needsConfirm(action.kind) && root.armedKey !== key) {
-      root.armedKey = key
-      disarm.restart()
+      root.arm(key)
       return
     }
     root.armedKey = ""
@@ -252,36 +218,58 @@ Panel {
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", argv.map(Util.shellQuote).join(" ")])
     root.close()
   }
-  function hide(key, title) {
-    if (runner.running) return
-    root.runTool(["ignore", key])
-    runner.hideKey = key  // Undo shows only once hiding worked
-    runner.hideTitle = title
+  // Issues by number. Accept = ignore for good, or remember a startup change as yours.
+  function setIssues(status, numbers, doneText) {
+    if (runner.running || !numbers.length) return
+    root.runTool(["set", status].concat(numbers.map(String)), doneText || "")
   }
-  // "Clear hidden": empties the list, the findings stay hidden. Two presses, like the others.
-  function forgetHidden() {
-    if (runner.running) return
-    if (root.armedKey !== "btn|forget") {
-      root.armedKey = "btn|forget"
-      disarm.restart()
-      return
-    }
+  function findIssue(n) {
+    for (var i = 0; i < findings.length; i++) if (findings[i].issue === Number(n)) return findings[i]
+    return null
+  }
+  function isChange(f) {
+    return !!f && (f.actions || []).some(function(a) { return a.kind === "accept-baseline" || a.kind === "accept-known" })
+  }
+  // A startup change or an unknown program takes two presses and has no Undo; the rest has Undo.
+  function accept(f, key) {
+    if (!f || !f.can_accept || runner.running) return
+    if (root.isChange(f) && root.armedKey !== key) { root.arm(key); return }
     root.armedKey = ""
-    root.runTool(["forget-hidden"], strings.t("hiddenCleared"))
+    root.setIssues("good", [f.issue], root.isChange(f) ? strings.t("accepted") : "")
+    if (!root.isChange(f)) { runner.undoIssue = f.issue; runner.undoTitle = strings.t("acceptedOne").arg("HK-" + f.issue) }
   }
-  // Opens a floating terminal that shows the prompt built from the Hidden list, or from one card
-  // (its hex "ask" token). Only there, after reading it, the user sends it to the default agent
-  // (omarchy-agent) or copies it, so one press here is enough.
-  function askAgent(card) {
-    if (runner.running) return
+  function later(f) {
+    if (!f || !f.can_later || runner.running) return
+    root.setIssues("later", [f.issue])
+    runner.undoIssue = f.issue
+    runner.undoTitle = strings.t("laterOne").arg("HK-" + f.issue)
+  }
+  function acceptAll(list, key) {
+    if (runner.running || !list.length) return
+    if (root.armedKey !== key) { root.arm(key); return }
+    root.armedKey = ""
+    root.setIssues("good", list.map(function(f) { return f.issue }), strings.t("accepted"))
+  }
+  function arm(key) { root.armedKey = key; disarm.restart() }
+  function undo() {
+    var n = root.undoIssue
+    root.undoIssue = 0
+    if (n) root.setIssues("open", [n], strings.t("shownAgain"))
+  }
+  // Opens a floating terminal that shows the prompt built from these issues. Only there, after
+  // reading it, the user sends it to the default agent (omarchy-agent) or copies it, so one press
+  // here is enough. The agent reports each result back by number.
+  function askAgent(numbers) {
+    if (runner.running || !numbers.length) return
     Util.execArgv(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--app-id=org.omarchy.terminal",
-                   "--title=Housekeeping", "-e", root.tool, "agent"].concat(card ? ["--card", String(card)] : []))
+                   "--title=Housekeeping", "-e", root.tool, "agent"].concat(numbers.map(function(n) { return "HK-" + Number(n) })))
     root.close()
   }
-  function unhide(key) {
-    if (runner.running) return
-    if (root.undoKey === key) root.undoKey = ""
-    root.runTool(["unignore", key], strings.t("shownAgain"))
+  // The window, on one of its tabs (decide, ignored, log, clean, system), at one issue if given.
+  function openWindow(tab, issue) {
+    root.close()
+    if (details.item) details.item.show(tab, issue || 0)
+    else { details.wantTab = tab; details.wantIssue = issue || 0; details.active = true }
   }
   // Through systemd, so the checks keep their low priority instead of running inside the shell.
   // --no-block: the daily check can take minutes, and the panel must stay usable meanwhile.
@@ -295,7 +283,7 @@ Panel {
     scanGuard.restart()
     runner.doneText = ""
     runner.errorText = ""
-    runner.hideKey = ""
+    runner.undoIssue = 0
     runner.command = ["systemctl", "--user", "start", "--no-block", "omarchy-housekeeping-quick.service",
                       "omarchy-housekeeping-hourly.service", "omarchy-housekeeping-daily.service"]
     runner.running = true
@@ -308,10 +296,8 @@ Panel {
       root.setStatus(strings.t("scanDone"), false)
     }
   }
-  // Keys and ids can hold "|" (a leftover's command line, a path): split off only the kind
-  // in front, and for "act" the action index at the end.
-  function cursorKind(k) { var i = k.indexOf("|"); return i < 0 ? k : k.slice(0, i) }
-  function cursorRest(k) { var i = k.indexOf("|"); return i < 0 ? "" : k.slice(i + 1) }
+  function cursorKind(k) { return k.split("|")[0] }
+  function cursorRest(k) { return k.split("|")[1] || "" }
   // Detached (stock Util.execArgv): a window left open must not block the next launch
   // or close when the shell restarts.
   function runSetup() {
@@ -328,10 +314,6 @@ Panel {
     Util.execArgv(["xdg-open", root.stateHome + "/omarchy-housekeeping/report.txt"])
   }
 
-  function findById(id) {
-    for (var i = 0; i < findings.length; i++) if (findings[i].id === id) return findings[i]
-    return null
-  }
   // Tab wraps from the last control to the first (and back); the arrows stop at the ends.
   function moveCursor(d, wrap) {
     var s = root.stops
@@ -346,49 +328,25 @@ Panel {
     root.revealNow()
   }
   function activateCursor() {
-    var kind = root.cursorKind(root.cursorKey), rest = root.cursorRest(root.cursorKey)
-    if (kind === "act") {
-      var cut = rest.lastIndexOf("|")
-      var f = root.findById(rest.slice(0, cut)), i = Number(rest.slice(cut + 1))
-      if (f) root.press(root.cursorKey, f.id, i, f.actions[i])
-    } else if (kind === "hide") {
-      var g = root.findings.concat(root.reclaim).filter(function(x) { return x.key === rest })[0]
-      root.hide(rest, g ? (g.title || g.what) : rest)
-    } else if (kind === "ask") {
-      var af = root.findById(rest)
-      if (af && af.ask) root.askAgent(af.ask)
-    } else if (kind === "fold") {
-      if (rest === "usage") root.openReport()  // the report lists the unused programs by name
-      else root.toggleOpen(rest)
-    } else if (kind === "open") {
-      root.openFolder(rest)
-    } else if (kind === "pick") {
-      root.togglePick(rest)
-    } else if (kind === "unhide") {
-      root.unhide(rest)
-    } else if (kind === "undo") {
-      root.unhide(root.undoKey)
-    } else if (rest === "agent") {
-      root.askAgent()
-    } else if (rest === "forget") {
-      root.forgetHidden()
-    } else if (rest === "clean") {
-      root.cleanNow()
-    } else if (rest === "check") {
-      root.checkNow()
-    } else if (rest === "report") {
-      root.openReport()
-    } else if (rest === "setup") {
-      root.runSetup()
-    }
+    var key = root.cursorKey, kind = root.cursorKind(key), rest = root.cursorRest(key)
+    if (kind === "open") root.openWindow("decide", Number(rest))
+    else if (kind === "accept") root.accept(root.findIssue(rest), key)
+    else if (kind === "ask") root.askAgent([rest])
+    else if (kind === "later") root.later(root.findIssue(rest))
+    else if (kind === "undo") root.undo()
+    else if (rest === "more" || rest === "notes" || rest === "details") root.openWindow("decide")
+    else if (rest === "clean") root.openWindow("clean")
+    else if (rest === "answered") root.acceptAll(root.answeredNotes, key)
+    else if (rest === "check") root.checkNow()
+    else if (rest === "setup") root.runSetup()
   }
-  function hideCursor() {
-    var kind = root.cursorKind(root.cursorKey), rest = root.cursorRest(root.cursorKey)
-    if (kind === "hide") root.activateCursor()
-    else if (kind === "act" || kind === "ask") {
-      var f = root.findById(kind === "ask" ? rest : rest.slice(0, rest.lastIndexOf("|")))
-      if (f && f.ignorable) root.hide(f.key, f.title)
-    }
+  // a, g and x act on the card the cursor is on, whichever of its buttons that is.
+  function cardKey(what) {
+    var f = root.findIssue(root.cursorRest(root.cursorKey))
+    if (!f) return
+    if (what === "accept" && f.can_accept) { root.cursorKey = "accept|" + f.issue; root.accept(f, root.cursorKey) }
+    else if (what === "ask" && root.hasAgent) root.askAgent([f.issue])
+    else if (what === "later") root.later(f)
   }
   // Scrolls only once the layout has settled: right after an action a new row can still sit
   // at the top of the list, and scrolling to it there would jump the list away from the cursor.
@@ -438,14 +396,6 @@ Panel {
     ? 100 * (report.memory.total - report.memory.available) / report.memory.total : -1
   readonly property real diskValue: report && report.disk && report.disk.pct !== undefined ? report.disk.pct : -1
 
-  readonly property string usageText: {
-    var u = report && report.usage ? report.usage : ({})
-    if (u.tracked_days === undefined) return strings.t("usageSoon")
-    if (u.tracked_days < 30) return strings.t("usageIn").arg(num(30 - Math.floor(u.tracked_days)))
-    var n = (u.never || []).length + (u["30"] || []).length + (u["60"] || []).length + (u["90"] || []).length
-    return n ? strings.tn("usageCount", n).arg(num(n)) : strings.t("usageNone")
-  }
-
   FileView {
     id: reportFile
     path: root.reportPath
@@ -468,8 +418,8 @@ Panel {
     environment: ({ MALLOC_CONF: null })
     property string doneText: ""
     property string errorText: ""
-    property string hideKey: ""
-    property string hideTitle: ""
+    property int undoIssue: 0
+    property string undoTitle: ""
     stderr: SplitParser {
       onRead: function(line) {
         var d = String(line || "").trim()
@@ -481,9 +431,9 @@ Panel {
       if (exitCode !== 0) root.checking = false
       if (exitCode !== 0) root.setStatus(runner.errorText || strings.t("failed").arg(exitCode), true)
       else if (runner.doneText) root.setStatus(runner.doneText, false)
-      if (exitCode === 0 && runner.hideKey) {
-        root.undoKey = runner.hideKey
-        root.undoTitle = runner.hideTitle
+      if (exitCode === 0 && runner.undoIssue) {
+        root.undoIssue = runner.undoIssue
+        root.undoTitle = runner.undoTitle
         undoTimer.restart()
       }
       reportFile.reload()
@@ -499,15 +449,25 @@ Panel {
   Timer { id: revealLater; interval: 50; onTriggered: root.revealNow() }
   Timer { id: disarm; interval: 4000; onTriggered: root.armedKey = "" }
   Timer { id: statusTimer; interval: 4000; onTriggered: root.status = "" }
-  Timer { id: undoTimer; interval: 6000; onTriggered: root.undoKey = "" }
+  Timer { id: undoTimer; interval: 6000; onTriggered: root.undoIssue = 0 }
 
   // Keeps "checked 3 min ago" honest, only while the panel is open.
   Timer {
     interval: 30000
     repeat: true
-    running: root.opened
+    running: root.opened || details.active
     triggeredOnStart: true
     onTriggered: root.now = Date.now() / 1000
+  }
+
+  Loader {
+    id: details
+    active: false
+    property string wantTab: ""
+    property int wantIssue: 0
+    onActiveChanged: if (active) setSource("Details.qml", { host: root })
+    onLoaded: item.show(wantTab, wantIssue)
+    Connections { target: details.item; function onDismissed() { details.active = false } }
   }
 
   implicitWidth: button.implicitWidth
@@ -570,12 +530,12 @@ Panel {
     CursorRing { visible: sb.hasCursor }
   }
 
-  // The small × that hides a finding (undo appears for a few seconds, and Hidden lists it).
+  // The small × that ignores a card for now (Undo appears for a few seconds).
   component Dismiss: Rectangle {
     id: dismiss
-    property string findingKey: ""
-    property string findingTitle: ""
-    readonly property bool hasCursor: root.cursorKey === "hide|" + findingKey
+    property var f: null
+    readonly property string key: f ? "later|" + f.issue : ""
+    readonly property bool hasCursor: key !== "" && root.cursorKey === key
     width: Style.space(22)
     height: width
     radius: Math.min(4, Style.cornerRadius || 0)
@@ -591,8 +551,8 @@ Panel {
       font.pixelSize: Style.font.caption
     }
     HoverHandler { id: dismissHover; cursorShape: Qt.PointingHandCursor }
-    TapHandler { enabled: !runner.running; onTapped: root.hide(dismiss.findingKey, dismiss.findingTitle) }
-    PanelToolTip { visible: dismissHover.hovered; text: strings.t("hide") }
+    TapHandler { enabled: !runner.running; onTapped: root.later(dismiss.f) }
+    PanelToolTip { visible: dismissHover.hovered; text: strings.t("laterHint") }
   }
 
   // A ring that fills to a percentage, the number in the middle, a short fact below.
@@ -659,45 +619,42 @@ Panel {
     }
   }
 
-  // One folded row: icon, name, a value on the right, opens on click or Enter.
-  component FoldRow: Item {
-    id: fold
-    property string foldKey: ""
+  // One row that opens the window: icon, name, a value on the right.
+  component LinkRow: Item {
+    id: link
+    property string key: ""
     property string icon: ""
     property string title: ""
     property string trailing: ""
-    property bool foldable: true
-    property bool tappable: foldable
-    readonly property bool open: root.isOpen(foldKey)
-    readonly property bool hasCursor: root.cursorKey === "fold|" + foldKey
+    readonly property bool hasCursor: root.cursorKey === key
     width: parent ? parent.width : 0
     height: Style.space(34)
-    onHasCursorChanged: if (hasCursor) root.reveal(fold)
+    onHasCursorChanged: if (hasCursor) root.reveal(link)
 
     Rectangle {
       anchors.fill: parent
       radius: Math.min(4, Style.cornerRadius || 0)
-      color: (hover.hovered && fold.tappable) || fold.hasCursor ? root.hoverFill : root.faint
-      CursorRing { visible: fold.hasCursor }
+      color: hover.hovered || link.hasCursor ? root.hoverFill : root.faint
+      CursorRing { visible: link.hasCursor }
     }
-    HoverHandler { id: hover; cursorShape: fold.tappable ? Qt.PointingHandCursor : Qt.ArrowCursor }
-    TapHandler { enabled: fold.tappable; onTapped: { root.cursorKey = "fold|" + fold.foldKey; root.activateCursor() } }
+    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+    TapHandler { onTapped: { root.cursorKey = link.key; root.activateCursor() } }
 
     Label {
-      id: foldIcon
+      id: linkIcon
       anchors.left: parent.left
       anchors.leftMargin: Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
-      text: fold.icon
+      text: link.icon
       color: root.dim
     }
     Label {
-      anchors.left: foldIcon.right
+      anchors.left: linkIcon.right
       anchors.leftMargin: Style.space(10)
       anchors.right: trail.left
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
-      text: fold.title
+      text: link.title
       font.pixelSize: Style.font.bodySmall
     }
     Label {
@@ -705,8 +662,8 @@ Panel {
       anchors.right: chevron.left
       anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
-      width: Math.min(implicitWidth, fold.width * 0.45)
-      text: fold.trailing
+      width: Math.min(implicitWidth, link.width * 0.45)
+      text: link.trailing
       color: root.dim
       font.pixelSize: Style.font.caption
     }
@@ -715,40 +672,9 @@ Panel {
       anchors.right: parent.right
       anchors.rightMargin: Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
-      text: !fold.foldable ? "" : fold.open ? "󰅀" : (Commons.I18n.rightToLeft ? "󰅁" : "󰅂")
+      text: Commons.I18n.rightToLeft ? "󰅁" : "󰅂"
       color: root.dim
       font.pixelSize: Style.font.caption
-    }
-  }
-
-  // The buttons of one finding, plus nothing else; shared by cards and notes.
-  component ActionRow: Flow {
-    id: actionRow
-    property var f: null
-    spacing: Style.space(6)
-    // Ask agent on every warning card (not on info notes), once omarchy-agent is installed.
-    readonly property bool askable: !!(f && f.ask && f.level !== "info" && root.report && root.report.agent)
-    visible: !!f && ((f.actions || []).length > 0 || askable)
-    Repeater {
-      model: actionRow.f ? actionRow.f.actions : []
-      delegate: SmallButton {
-        required property var modelData
-        required property int index
-        readonly property string key: "act|" + actionRow.f.id + "|" + index
-        normalText: root.plain(modelData.label)
-        armedText: root.confirmLabel(modelData.kind)
-        armed: root.armedKey === key
-        hasCursor: root.cursorKey === key
-        enabled: !runner.running
-        onClicked: { root.cursorKey = key; root.press(key, actionRow.f.id, index, modelData) }
-      }
-    }
-    SmallButton {
-      visible: actionRow.askable
-      normalText: "󰚩 " + strings.t("askAgent")
-      hasCursor: !!actionRow.f && root.cursorKey === "ask|" + actionRow.f.id
-      enabled: !runner.running
-      onClicked: { root.cursorKey = "ask|" + actionRow.f.id; root.askAgent(actionRow.f.ask) }
     }
   }
 
@@ -769,15 +695,20 @@ Panel {
       onMoveRequested: function(dx, dy) { root.moveCursor(dy !== 0 ? dy : dx) }
       onTabRequested: function(direction) { root.moveCursor(direction, true) }
       onActivateRequested: { if (root.keyHeld) return; root.keyHeld = true; if (!root.bringCursorBack()) root.activateCursor() }
-      onDeleteRequested: { if (root.keyHeld) return; root.keyHeld = true; if (!root.bringCursorBack()) root.hideCursor() }
+      onDeleteRequested: { if (root.keyHeld) return; root.keyHeld = true; if (!root.bringCursorBack()) root.cardKey("later") }
       Keys.onReleased: function(event) {
         if (!event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space
-            || event.key === Qt.Key_Delete || event.key === Qt.Key_X)) root.keyHeld = false
+            || event.key === Qt.Key_Delete || event.key === Qt.Key_X || event.key === Qt.Key_A || event.key === Qt.Key_G)) root.keyHeld = false
       }
       onTextKey: function(t) {
         if (t === "r") root.checkNow()
-        else if (t === "x") { if (!root.bringCursorBack()) root.hideCursor() }
-        else if (t === "u" && root.undoKey) root.unhide(root.undoKey)
+        else if (t === "d") root.openWindow("decide")
+        else if (t === "u" && root.undoIssue) root.undo()
+        else if (t === "x" || t === "a" || t === "g") {
+          if (root.keyHeld) return
+          root.keyHeld = true
+          if (!root.bringCursorBack()) root.cardKey(t === "x" ? "later" : t === "a" ? "accept" : "ask")
+        }
       }
 
       Column {
@@ -886,7 +817,7 @@ Panel {
             spacing: Style.space(8)
 
             Repeater {
-              model: root.urgent
+              model: root.cards
               delegate: Rectangle {
                 id: card
                 required property var modelData
@@ -930,22 +861,44 @@ Panel {
                       id: cardTitle
                       anchors.left: cardIcon.right
                       anchors.leftMargin: Style.space(8)
-                      anchors.right: cardDismiss.visible ? cardDismiss.left : parent.right
-                      anchors.rightMargin: Style.space(6)
+                      anchors.right: cardNumber.left
+                      anchors.rightMargin: Style.space(8)
                       anchors.top: parent.top
                       anchors.topMargin: parent.lineTop
-                      text: root.plain(card.modelData.title)
+                      text: root.plain(card.modelData.title) + (card.modelData.more ? " (" + root.num(card.modelData.more + 1) + "×)" : "")
                       font.bold: true
+                      font.underline: titleHover.hovered
                       wrapMode: Text.Wrap
                       maximumLineCount: 2
+                      readonly property bool hasCursor: root.cursorKey === "open|" + card.modelData.issue
+                      onHasCursorChanged: if (hasCursor) root.reveal(cardTitle)
+                      HoverHandler { id: titleHover; cursorShape: Qt.PointingHandCursor }
+                      TapHandler { onTapped: root.openWindow("decide", card.modelData.issue) }
+                      Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -Style.space(3)
+                        visible: cardTitle.hasCursor
+                        color: "transparent"
+                        radius: Math.min(4, Style.cornerRadius || 0)
+                        border.width: 2
+                        border.color: root.fg
+                      }
+                    }
+                    Label {
+                      id: cardNumber
+                      anchors.right: cardDismiss.visible ? cardDismiss.left : parent.right
+                      anchors.rightMargin: Style.space(6)
+                      anchors.baseline: cardTitle.baseline
+                      text: "HK-" + card.modelData.issue
+                      color: root.dim
+                      font.pixelSize: Style.font.caption
                     }
                     Dismiss {
                       id: cardDismiss
                       anchors.right: parent.right
                       anchors.top: parent.top
-                      visible: !!card.modelData.ignorable
-                      findingKey: String(card.modelData.key)
-                      findingTitle: root.plain(card.modelData.title)
+                      visible: !!card.modelData.can_later
+                      f: card.modelData
                     }
                   }
                   Label {
@@ -957,384 +910,89 @@ Panel {
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
                   }
-                  ActionRow { width: parent.width; topPadding: Style.space(4); f: card.modelData }
+                  Label {
+                    width: parent.width
+                    visible: text !== ""
+                    text: root.noteLine(card.modelData)
+                    color: Commons.Color.accent
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                  }
+                  Row {
+                    topPadding: Style.space(4)
+                    spacing: Style.space(6)
+                    visible: !!card.modelData.can_accept || root.hasAgent
+                    SmallButton {
+                      readonly property string key: "accept|" + card.modelData.issue
+                      visible: !!card.modelData.can_accept
+                      normalText: "󰄬 " + strings.t("accept")
+                      armedText: strings.t("confirm.accept-baseline")
+                      armed: root.armedKey === key
+                      hasCursor: root.cursorKey === key
+                      enabled: !runner.running
+                      onClicked: { root.cursorKey = key; root.accept(card.modelData, key) }
+                    }
+                    SmallButton {
+                      visible: root.hasAgent
+                      normalText: "󰚩 " + strings.t(card.modelData.status === "open" ? "askAgent" : "askAgain")
+                      hasCursor: root.cursorKey === "ask|" + card.modelData.issue
+                      enabled: !runner.running
+                      onClicked: { root.cursorKey = "ask|" + card.modelData.issue; root.askAgent([card.modelData.issue]) }
+                    }
+                  }
                 }
               }
             }
 
-            // ---- clean: tick what to remove, one button, then "Freed X"
+            LinkRow {
+              visible: root.urgent.length > root.cards.length
+              key: "row|more"
+              icon: "󰇘"
+              title: strings.tn("moreIssues", root.urgent.length - root.cards.length).arg(root.num(root.urgent.length - root.cards.length))
+            }
+
             Rectangle {
-              id: freedBanner
               width: column.width
-              visible: !!root.lastClean
-              height: visible ? freedRow.implicitHeight + Style.space(20) : 0
+              visible: root.answeredNotes.length > 0
+              height: visible ? answered.implicitHeight + Style.space(20) : 0
               radius: Math.min(6, Style.cornerRadius || 0)
-              readonly property color tint: root.cleanFailed ? Commons.Color.urgent : Commons.Color.accent
-              color: Qt.rgba(tint.r, tint.g, tint.b, 0.14)
-              Row {
-                id: freedRow
-                anchors.centerIn: parent
-                spacing: Style.space(10)
-                Label { id: freedGlyph; text: root.cleanFailed ? "󰀨" : "󰄬"; color: freedBanner.tint; font.pixelSize: Style.font.title; anchors.verticalCenter: parent.verticalCenter }
-                Label {
-                  anchors.verticalCenter: parent.verticalCenter
-                  // Never wider than the banner minus its padding: wraps instead of touching the edges.
-                  width: Math.min(implicitWidth, freedBanner.width - 2 * Style.space(12) - freedGlyph.width - freedRow.spacing)
-                  wrapMode: Text.Wrap
-                  text: root.cleanFailed ? strings.t("cleanedPartly")
-                    : root.lastClean && root.lastClean.freed > 0 ? strings.t("freed").arg(root.human(root.lastClean.freed))
-                    : strings.t("cleaned")
-                  font.pixelSize: Style.font.subtitle
-                  font.bold: true
-                }
-              }
-            }
-
-            Column {
-              width: column.width
-              visible: !!root.report
-              spacing: Style.space(4)
-
-              Item {
-                width: parent.width
-                height: cleanTitle.implicitHeight + Style.space(4)
-                Label {
-                  id: cleanTitle
-                  anchors.left: parent.left
-                  text: root.reclaim.length ? strings.t("cleanTitle") : strings.t("nothingToClean")
-                  font.pixelSize: Style.font.bodySmall
-                  font.bold: true
-                  color: root.reclaim.length ? root.fg : root.dim
-                }
-                Label {
-                  anchors.right: parent.right
-                  anchors.rightMargin: root.sizeInset
-                  visible: root.reclaim.length > 0
-                  text: strings.t("canFree").arg(root.human(root.report && root.report.reclaim_total || 0))
-                  color: root.dim
-                  font.pixelSize: Style.font.caption
-                }
-              }
-
-              Repeater {
-                model: root.reclaim
-                delegate: Rectangle {
-                  id: pickRow
-                  required property var modelData
-                  readonly property bool canTick: root.tickable(modelData)
-                  readonly property string key: (canTick ? "pick|" : "hide|") + modelData.key
-                  readonly property bool on: root.picked(modelData)
-                  readonly property bool hasCursor: root.cursorKey === key
-                  width: column.width
-                  height: Math.max(Style.space(36), pickText.implicitHeight + Style.space(12))
-                  radius: Math.min(4, Style.cornerRadius || 0)
-                  color: pickHover.hovered || hasCursor ? root.hoverFill : root.faint
-                  CursorRing { visible: pickRow.hasCursor && pickRow.canTick }  // else the × carries it, as on cards
-                  onHasCursorChanged: if (hasCursor) root.reveal(pickRow)
-                  HoverHandler { id: pickHover; cursorShape: pickRow.canTick ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                  TapHandler { enabled: !runner.running && pickRow.canTick; onTapped: { root.cursorKey = pickRow.key; root.togglePick(pickRow.modelData.key) } }
-
-                  Label {
-                    id: box
-                    anchors.left: parent.left
-                    anchors.leftMargin: Style.space(10)
-                    anchors.verticalCenter: parent.verticalCenter
-                    // A row it can't safely clean shows an info mark; × on the right dismisses it.
-                    text: !pickRow.canTick ? "󰋼" : pickRow.on ? "󰄵" : "󰄱"
-                    color: pickRow.on ? Commons.Color.accent : root.dim
-                    font.pixelSize: Style.font.subtitle
-                  }
-                  Column {
-                    id: pickText
-                    anchors.left: box.right
-                    anchors.leftMargin: Style.space(10)
-                    anchors.right: pickSize.left
-                    anchors.rightMargin: Style.space(8)
-                    anchors.verticalCenter: parent.verticalCenter
-                    Label {
-                      width: parent.width
-                      text: root.plain(pickRow.modelData.what) + (pickRow.modelData.sudo && pickRow.canTick ? "  󰌾" : "")
-                      font.pixelSize: Style.font.bodySmall
-                      elide: Text.ElideMiddle
-                    }
-                    Label {
-                      width: parent.width
-                      visible: !!pickRow.modelData.detail
-                      text: root.plain(pickRow.modelData.detail)
-                      color: root.dim
-                      font.pixelSize: Style.font.caption
-                      elide: Text.ElideMiddle
-                    }
-                  }
-                  Label {
-                    id: pickSize
-                    // Same right edge on every row, with or without the ×.
-                    anchors.right: parent.right
-                    anchors.rightMargin: root.sizeInset
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: pickRow.modelData.size ? root.human(pickRow.modelData.size) : ""
-                    color: pickRow.on ? root.fg : root.dim
-                    font.pixelSize: Style.font.bodySmall
-                    font.bold: pickRow.on
-                  }
-                  Dismiss {
-                    id: pickDismiss
-                    anchors.right: parent.right
-                    anchors.rightMargin: Style.space(6)
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: !pickRow.canTick
-                    findingKey: String(pickRow.modelData.key)
-                    findingTitle: root.plain(pickRow.modelData.what)
-                  }
-                }
-              }
-
-              Button {
-                width: parent.width
-                visible: root.reclaim.length > 0
-                topPadding: Style.space(8)
-                iconText: root.armedKey === "clean" ? "󰆴" : "󰃢"
-                text: !root.chosen.length ? strings.t("tickSomething")
-                  : root.armedKey === "clean"
-                    ? (root.chosenSize > 0 ? strings.t("deleteSize").arg(root.human(root.chosenSize)) : strings.t("deleteThese"))
-                    : (root.chosenSize > 0 ? strings.t("cleanSize").arg(root.human(root.chosenSize)) : strings.t("cleanThese"))
-                fontSize: Style.font.body
-                foreground: root.armedKey === "clean" ? Commons.Color.urgent : root.fg
-                fontFamily: root.fontFamily
-                bordered: true
-                hasCursor: root.cursorKey === "btn|clean"
-                onHasCursorChanged: if (hasCursor) root.reveal(this)
-                CursorRing { visible: parent.hasCursor }
-                enabled: root.chosen.length > 0 && !runner.running
-                onClicked: { root.cursorKey = "btn|clean"; root.cleanNow() }
-              }
-              Label {
-                width: parent.width
-                visible: root.chosenSudo && root.reclaim.length > 0
-                horizontalAlignment: Text.AlignHCenter
-                text: strings.t("needsPassword")
-                color: root.dim
-                font.pixelSize: Style.font.caption
-              }
-            }
-
-            FoldRow {
-              visible: !!root.report
-              foldKey: "busy"
-              foldable: root.busyHasData
-              icon: "󰓅"
-              title: strings.t("busiest")
-              trailing: root.report && root.report.top_cpu && root.report.top_cpu.length
-                ? root.plain(root.report.top_cpu[0].name) + " " + root.num(root.report.top_cpu[0].cpu) + "%" : ""
-            }
-            Column {
-              width: parent.width
-              visible: root.isOpen("busy")
-              leftPadding: Style.space(34)
-              spacing: Style.space(2)
-              Repeater {
-                model: root.report && root.report.top_cpu ? root.report.top_cpu.slice(0, 3).map(function(t) {
-                  return { name: t.name, value: root.num(t.cpu) + "% " + strings.t("cpu") } }).concat(
-                  (root.report.top_ram || []).slice(0, 3).map(function(t) {
-                  return { name: t.name, value: root.human(t.anon) + " " + strings.t("ram") } })) : []
-                delegate: Item {
-                  required property var modelData
-                  width: column.width - Style.space(44)
-                  height: busyName.implicitHeight
-                  Label { id: busyName; anchors.left: parent.left; width: parent.width - busyValue.implicitWidth - Style.space(8); text: root.plain(modelData.name); font.pixelSize: Style.font.caption }
-                  Label { id: busyValue; anchors.right: parent.right; text: modelData.value; color: root.dim; font.pixelSize: Style.font.caption }
-                }
-              }
-            }
-
-            FoldRow {
-              visible: root.space.length > 0
-              foldKey: "space"
-              icon: "󰉋"
-              title: strings.t("biggest")
-              trailing: root.space.length
-                ? root.plain(String(root.space[0].path).split("/").pop()) + " " + root.human(root.space[0].size) : ""
-            }
-            Column {
-              id: spaceList
-              width: parent.width
-              visible: root.isOpen("space") && root.space.length > 0
-              leftPadding: Style.space(28)
-              spacing: Style.space(2)
-              Repeater {
-                model: root.isOpen("space") ? root.space : []
-                delegate: Rectangle {
-                  id: spaceRow
-                  required property var modelData
-                  readonly property string key: "open|" + modelData.dir
-                  readonly property bool hasCursor: root.cursorKey === key
-                  width: column.width - Style.space(28)
-                  height: spacePath.implicitHeight + Style.space(10)
-                  radius: Math.min(4, Style.cornerRadius || 0)
-                  color: spaceHover.hovered || hasCursor ? root.hoverFill : "transparent"
-                  onHasCursorChanged: if (hasCursor) root.reveal(spaceRow)
-                  CursorRing { visible: spaceRow.hasCursor }
-                  HoverHandler { id: spaceHover; cursorShape: Qt.PointingHandCursor }
-                  TapHandler { onTapped: { root.cursorKey = spaceRow.key; root.activateCursor() } }
-                  Label {
-                    id: spacePath
-                    anchors.left: parent.left
-                    anchors.leftMargin: Style.space(6)
-                    anchors.right: spaceSize.left
-                    anchors.rightMargin: Style.space(8)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.plain(spaceRow.modelData.path)
-                    font.pixelSize: Style.font.caption
-                    elide: Text.ElideMiddle
-                  }
-                  Label {
-                    id: spaceSize
-                    anchors.right: parent.right
-                    anchors.rightMargin: Style.space(10)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.human(spaceRow.modelData.size)
-                    color: root.dim
-                    font.pixelSize: Style.font.caption
-                  }
-                }
-              }
-              Label {
-                leftPadding: Style.space(6)
-                text: strings.t("measured").arg(root.ago(root.report && root.report.times ? root.report.times.daily : 0))
-                color: root.dim
-                font.pixelSize: Style.font.caption
-              }
-            }
-
-            Repeater {
-              model: root.noteSections
-              delegate: Column {
-                id: sect
-                required property string modelData
-                width: column.width
-                spacing: Style.space(6)
-                FoldRow {
-                  foldKey: sect.modelData
-                  icon: root.sectionIcons[sect.modelData] || "󰃢"
-                  title: root.sectionName(sect.modelData)
-                  trailing: root.num((root.notesBySection[sect.modelData] || []).length)
-                }
-                Column {
-                  width: parent.width
-                  visible: root.isOpen(sect.modelData)
-                  leftPadding: Style.space(34)
-                  spacing: Style.space(8)
-                  Repeater {
-                    model: root.isOpen(sect.modelData) ? (root.notesBySection[sect.modelData] || []) : []
-                    delegate: Column {
-                      id: note
-                      required property var modelData
-                      width: sect.width - Style.space(44)
-                      spacing: Style.space(2)
-                      Item {
-                        width: parent.width
-                        height: Math.max(noteTitle.implicitHeight, noteDismiss.height)
-                        Label {
-                          id: noteTitle
-                          anchors.left: parent.left
-                          anchors.right: noteDismiss.visible ? noteDismiss.left : parent.right
-                          anchors.rightMargin: Style.space(6)
-                          anchors.verticalCenter: parent.verticalCenter
-                          text: root.plain(note.modelData.title)
-                          font.pixelSize: Style.font.bodySmall
-                        }
-                        Dismiss {
-                          id: noteDismiss
-                          anchors.right: parent.right
-                          anchors.verticalCenter: parent.verticalCenter
-                          visible: !!note.modelData.ignorable
-                          findingKey: String(note.modelData.key)
-                          findingTitle: root.plain(note.modelData.title)
-                        }
-                      }
-                      Label {
-                        width: parent.width
-                        visible: text !== ""
-                        text: root.plain(note.modelData.detail)
-                        color: root.dim
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideMiddle
-                      }
-                      ActionRow { width: parent.width; topPadding: Style.space(2); f: note.modelData }
-                    }
-                  }
-                }
-              }
-            }
-
-            FoldRow {
-              visible: !!root.report
-              foldKey: "usage"
-              icon: "󰈙"
-              title: strings.t("unused")
-              trailing: root.usageText
-              foldable: false
-              tappable: root.unusedCount > 0
-            }
-
-            FoldRow {
-              visible: root.hidden.length > 0
-              foldKey: "hidden"
-              icon: "󰈉"
-              title: strings.t("hidden")
-              trailing: root.num(root.hidden.length)
-            }
-            Column {
-              width: parent.width
-              visible: root.isOpen("hidden") && root.hidden.length > 0
-              leftPadding: Style.space(34)
-              spacing: Style.space(6)
-              Repeater {
-                model: root.isOpen("hidden") ? root.hidden : []
-                delegate: Item {
-                  id: hid
-                  required property var modelData
-                  width: column.width - Style.space(44)
-                  height: Math.max(hidTitle.implicitHeight, hidButton.implicitHeight)
-                  Label {
-                    id: hidTitle
-                    anchors.left: parent.left
-                    anchors.right: hidButton.left
-                    anchors.rightMargin: Style.space(8)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: root.plain(hid.modelData.title)
-                    color: root.dim
-                    font.pixelSize: Style.font.caption
-                  }
-                  SmallButton {
-                    id: hidButton
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    normalText: strings.t("showAgain")
-                    hasCursor: root.cursorKey === "unhide|" + hid.modelData.key
-                    enabled: !runner.running
-                    onClicked: root.unhide(String(hid.modelData.key))
-                  }
-                }
-              }
-              Row {
+              color: root.faint
+              Column {
+                id: answered
+                x: Style.space(14)
+                y: Style.space(10)
+                width: parent.width - 2 * x
                 spacing: Style.space(8)
-                SmallButton {
-                  visible: !!(root.report && root.report.agent)
-                  normalText: "󰚩 " + strings.t("askAgent")
-                  hasCursor: root.cursorKey === "btn|agent"
-                  enabled: !runner.running
-                  onClicked: { root.cursorKey = "btn|agent"; root.askAgent() }
+                Label {
+                  width: parent.width
+                  wrapMode: Text.Wrap
+                  text: "󰚩 " + strings.tn("answeredNotes", root.answeredNotes.length).arg(root.num(root.answeredNotes.length))
+                  font.pixelSize: Style.font.bodySmall
                 }
                 SmallButton {
-                  normalText: strings.t("clearHidden")
-                  armedText: strings.t("confirm.forget-hidden")
-                  armed: root.armedKey === "btn|forget"
-                  hasCursor: root.cursorKey === "btn|forget"
+                  normalText: "󰄬 " + strings.t("acceptN").arg(root.num(root.answeredNotes.length))
+                  armedText: strings.t("confirm.accept-baseline")
+                  armed: root.armedKey === "btn|answered"
+                  hasCursor: root.cursorKey === "btn|answered"
                   enabled: !runner.running
-                  onClicked: { root.cursorKey = "btn|forget"; root.forgetHidden() }
+                  onClicked: { root.cursorKey = "btn|answered"; root.acceptAll(root.answeredNotes, "btn|answered") }
                 }
               }
+            }
+
+            LinkRow {
+              visible: root.otherNotes.length > 0
+              key: "row|notes"
+              icon: "󰋼"
+              title: strings.tn("notes", root.otherNotes.length).arg(root.num(root.otherNotes.length))
+            }
+            LinkRow {
+              visible: root.reclaim.length > 0
+              key: "row|clean"
+              icon: "󰃢"
+              title: strings.t("cleanTitle")
+              trailing: root.report && root.report.reclaim_total ? strings.t("canFree").arg(root.human(root.report.reclaim_total)) : ""
             }
           }
         }
@@ -1347,7 +1005,7 @@ Panel {
 
           Rectangle {
             width: parent.width
-            visible: root.undoKey !== ""
+            visible: root.undoIssue > 0
             height: visible ? undoRow.implicitHeight + Style.space(10) : 0
             radius: Math.min(4, Style.cornerRadius || 0)
             color: root.faint
@@ -1357,7 +1015,7 @@ Panel {
               anchors.right: undoButton.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              text: strings.t("hiddenOne").arg(root.undoTitle)
+              text: root.undoTitle
               color: root.dim
               font.pixelSize: Style.font.caption
             }
@@ -1369,7 +1027,7 @@ Panel {
               normalText: strings.t("undo")
               hasCursor: root.cursorKey === "undo"
               enabled: !runner.running
-              onClicked: root.unhide(root.undoKey)
+              onClicked: root.undo()
             }
             Item { id: undoRow; implicitHeight: undoButton.implicitHeight }
           }
@@ -1409,7 +1067,19 @@ Panel {
             visible: !root.needsSetup
             spacing: Style.space(6)
             Button {
-              width: (parent.width - parent.spacing) * 0.65
+              width: (parent.width - parent.spacing) / 2
+              iconText: "󰍜"
+              text: strings.t("details")
+              fontSize: Style.font.bodySmall
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              bordered: true
+              hasCursor: root.cursorKey === "btn|details"
+              CursorRing { visible: parent.hasCursor }
+              onClicked: root.openWindow("decide")
+            }
+            Button {
+              width: (parent.width - parent.spacing) / 2
               iconText: "󰍉"
               text: root.checking ? strings.t("checking") : strings.t("checkNow")
               fontSize: Style.font.bodySmall
@@ -1421,24 +1091,12 @@ Panel {
               enabled: !runner.running && !root.checking
               onClicked: root.checkNow()
             }
-            Button {
-              width: (parent.width - parent.spacing) * 0.35
-              iconText: "󰈙"
-              text: strings.t("fullReport")
-              fontSize: Style.font.bodySmall
-              foreground: root.fg
-              fontFamily: root.fontFamily
-              bordered: true
-              hasCursor: root.cursorKey === "btn|report"
-              CursorRing { visible: parent.hasCursor }
-              onClicked: root.openReport()
-            }
           }
 
           Label {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
-            text: root.needsSetup ? strings.t("keysSetup") : root.undoKey ? strings.t("keysUndo") : strings.t("keys")
+            text: root.needsSetup ? strings.t("keysSetup") : root.undoIssue ? strings.t("keysUndo") : strings.t("keys")
             color: root.dim
             font.pixelSize: Style.font.caption
           }

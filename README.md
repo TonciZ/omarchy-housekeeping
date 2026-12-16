@@ -1,6 +1,6 @@
 # Housekeeping
 
-<img src="preview.png" width="436" alt="Housekeeping: the panel with CPU, RAM and disk rings, a clean-up list with tick boxes and a Clean button">
+<img src="preview.png" width="436" alt="Housekeeping: the panel with CPU, RAM and disk rings and numbered cards, each with Accept and Ask agent buttons">
 
 A broom in the Omarchy bar that watches for what silently slows your machine down,
 and cleans up on one click.
@@ -28,6 +28,24 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
 
 The broom is plain when all is well, yellow or red when something needs you, with a
 count. Click it for the panel.
+
+## Deciding
+
+Every problem gets a number, such as HK-12, and keeps it: when it comes back it is the same
+number again. The panel only asks what to do with it.
+
+- **Accept**: this is fine, ignore it for good. For a startup change: remember it as mine.
+- **Ask agent**: your coding agent looks into it and reports the result back under that number.
+- **×**: not now. It stays away until it gets worse, or for 7 days (`later_days`).
+
+Things that end by themselves, such as high CPU, close on their own once a check no longer
+sees them. Something marked as fixed is checked too: if it is still there, it opens again.
+
+**Details** opens a window with the rest: everything about each issue and its other buttons
+(stop a program, open a log), what is ignored, a log of every decision (who, when and why),
+Clean up, and what is busy or big on this system.
+
+<img src="screenshots/window.png" width="820" alt="The Housekeeping window on the Log tab: numbered issues with what was decided, by whom, when and why">
 
 ## Themes
 
@@ -76,7 +94,7 @@ group only. The system part never deletes anything and never changes system sett
 
 ## Clean up
 
-The panel lists what can be cleaned, each with its size and a tick box:
+The window's Clean up tab lists what can be cleaned, each with its size and a tick box:
 
 | Item | Starts | How |
 |---|---|---|
@@ -88,31 +106,31 @@ The panel lists what can be cleaned, each with its size and a tick box:
 | Leftover `/var/lib` folders | report only | shows the command, never deletes it for you |
 
 Press **Clean**, then **Delete?** to confirm. Anything that needs sudo opens one terminal
-that asks for your password. Afterwards the panel shows how much was freed. Folders in
+that asks for your password. Afterwards the tab shows how much was freed. Folders in
 `~/.local/share` are never offered for cleaning: that is your apps' data.
 
 ## Safety
 
-- **It reports and never fixes on its own.** Every stop, delete and accept is a button
-  you press twice. Holding a key down counts as one press, and Enter on a button the mouse
+- **It reports and never fixes on its own.** Stopping, deleting and accepting a startup change
+  take two presses; ignoring takes one and has Undo. Holding a key down counts as one press, and Enter on a button the mouse
   scrolled out of view only brings it back into view first.
 - **Stop** checks the process again before acting (start time and owner, through a
   pidfd), and never offers to stop the desktop, sound or the bar.
 - Cards about a service have **Open log**, which shows its last 300 log lines in a terminal
   (one press, it only reads). A user outside the `wheel` or `systemd-journal` group sees only
   their own services' logs there.
-- **Hiding** a finding (×) can be undone right away or later from the Hidden row. Findings
-  about startup changes and unknown programs can't be hidden, only accepted, since
-  hiding is how a malicious program would silence the check.
-- **Ask agent** (on a warning card, and in the Hidden row for everything hidden) opens a
-  terminal that shows the whole prompt built from that finding or from the hidden ones (paths,
+- Startup changes and unknown programs can't be ignored, only accepted by you, since hiding is
+  how a malicious program would silence the check. An agent can say it looks fine, but the
+  Accept button stays yours.
+- **Ask agent** opens a terminal that shows the whole prompt built from the chosen issues (paths,
   unit names, counts). Nothing is sent until you have read it and
   press **y**, which starts your default coding agent (`omarchy agent`) with it; **c** copies
   it for a manual handoff instead. The agent runs with its usual tools: the prompt asks it to
   change nothing without your yes, but that is a request, not a restriction. Control
   characters in the findings are replaced, so the preview shows what is really sent.
-  **Clear hidden** (two presses) empties the list; those findings stay hidden.
-  `omarchy-housekeeping unignore KEY` brings one back.
+- The agent answers with `omarchy-housekeeping reply`, which takes results only for the issues
+  in that request, for a week. This guards against mix-ups; it is not a lock against a program that
+  already runs as you. Every answer is in the log, marked as the agent's.
 - A full disk warning can be dismissed until the disk is 3% fuller. At 95% it can't be
   dismissed.
 - Ports, startup files and home-folder entries that exist when you install it count as
@@ -131,13 +149,15 @@ its default. A few useful ones:
   "quiet_apps": ["steam", "steamwebhelper", "gamescope", "obs", "HandBrake", "ghb"],
   "disk_warn_pct": 90,
   "cache_dir_offer_mb": 100,
-  "notify_warn_after_min": 60
+  "notify_warn_after_min": 60,
+  "later_days": 7
 }
 ```
 
 - `known_ports`: ports you expect to be open.
 - `ports_file`: a Markdown file whose table lists your known ports in its first column.
 - `quiet_apps`: programs allowed to use a lot of CPU (games, video tools).
+- `later_days`: how long × keeps something away.
 
 The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-housekeeping`.
 
@@ -145,11 +165,12 @@ The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-hous
 
 | What | Where |
 |---|---|
-| Findings, samples, folder sizes and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
+| Findings, issues and their log, samples, folder sizes and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
 | Settings | `~/.config/omarchy-housekeeping/config.json` |
 | System part results | `/var/lib/omarchy-housekeeping/` (root and `wheel` only) |
 
-You can read the latest report as text with `omarchy-housekeeping text`.
+You can read the latest report as text with `omarchy-housekeeping text`, and every issue with
+`omarchy-housekeeping issues all`.
 
 ## Remove
 
