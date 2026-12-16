@@ -28,6 +28,9 @@ Panel {
   property var report: null
   property bool reportBroken: false
   property string armedKey: ""
+  // What the armed press showed: "12@rev 13@rev". The second press acts on exactly these, and only
+  // if the list still matches; a refresh or an agent reply in between asks again.
+  property string armedRefs: ""
   property bool checking: false
   property string status: ""
   property bool statusBad: false
@@ -231,6 +234,18 @@ Panel {
     if (runner.running || !numbers.length) return
     root.runTool(["set", status].concat(numbers.map(String)), doneText || "")
   }
+  // Each issue with the version the user sees, so the tool refuses one that changed meanwhile.
+  function refsOf(list) {
+    return list.map(function(f) { return f.rev ? f.issue + "@" + f.rev : String(f.issue) }).sort().join(" ")
+  }
+  // Two presses on the same list. True on the second press if nothing changed; a changed list
+  // arms again with the new one, so it can only be accepted after it has been seen.
+  function confirmed(key, refs) {
+    if (root.armedKey === key && root.armedRefs === refs) return true
+    if (root.armedKey === key) root.setStatus(strings.t("listChanged"), true)
+    root.arm(key, refs)
+    return false
+  }
   function findIssue(n) {
     for (var i = 0; i < findings.length; i++) if (findings[i].issue === Number(n)) return findings[i]
     return null
@@ -241,9 +256,11 @@ Panel {
   // A startup change or an unknown program takes two presses and has no Undo; the rest has Undo.
   function accept(f, key) {
     if (!f || !f.can_accept || runner.running) return
-    if (root.isChange(f) && root.armedKey !== key) { root.arm(key); return }
+    var refs = root.refsOf([f])
+    if (root.isChange(f) && !root.confirmed(key, refs)) return
     root.armedKey = ""
-    root.setIssues("good", [f.issue], root.isChange(f) ? strings.t("accepted") : "")
+    root.armedRefs = ""
+    root.setIssues("good", refs.split(" "), root.isChange(f) ? strings.t("accepted") : "")
     if (!root.isChange(f)) { runner.undoIssue = f.issue; runner.undoTitle = strings.t("acceptedOne").arg("HK-" + f.issue) }
   }
   function later(f) {
@@ -254,11 +271,13 @@ Panel {
   }
   function acceptAll(list, key) {
     if (runner.running || !list.length) return
-    if (root.armedKey !== key) { root.arm(key); return }
+    var refs = root.refsOf(list)
+    if (!root.confirmed(key, refs)) return
     root.armedKey = ""
-    root.setIssues("good", list.map(function(f) { return f.issue }), strings.t("accepted"))
+    root.armedRefs = ""
+    root.setIssues("good", refs.split(" "), strings.t("accepted"))
   }
-  function arm(key) { root.armedKey = key; disarm.restart() }
+  function arm(key, refs) { root.armedKey = key; root.armedRefs = refs || ""; disarm.restart() }
   function undo() {
     var n = root.undoIssue
     root.undoIssue = 0

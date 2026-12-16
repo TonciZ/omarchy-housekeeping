@@ -9,7 +9,8 @@
   omarchy-housekeeping clean KEY..  clean the ticked items of the clean list (the widget's Clean button)
   omarchy-housekeeping issues [all] list the numbered issues to decide (all: the settled ones too)
   omarchy-housekeeping set STATUS N..  settle issues: good (ignore for good), later (for now),
-                                    fixed, gone, open (the widget)
+                                    fixed, gone, open (the widget). N@REV: only if the issue
+                                    is still the version REV that was shown, else nothing changes
   omarchy-housekeeping agent N..    show those issues as a prompt; send it to the default coding
                                     agent, or copy it, only on your answer (the widget)
   omarchy-housekeeping reply TOKEN N[,N] STATUS "why"   how that agent reports back; only for the
@@ -1195,6 +1196,13 @@ def issue_key(key):
     return "disk:root" if key.startswith("disk:root:") else key
 
 
+def issue_rev(found):
+    """This exact version of an issue: which findings make it up and what accepting would save.
+    The panel shows it and sends it back, so an accept never covers something the user did not see."""
+    parts = sorted([f["key"], f["id"], [a for a in f["actions"] if a["kind"] in ACCEPT_KINDS]] for f in found)
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
 def load_issues():
     path = STATE / "issues.json"
     db = load_json(path, None)
@@ -1249,6 +1257,10 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
             i = by_key[issue_key(k)] = new_issue(db, issue_key(k), str(titles.get(k, k)))
         i["fkey"], i["listed"] = k, True
         settle(i, "accepted", "you")
+    groups = {}
+    for f in findings:
+        groups.setdefault(issue_key(f["key"]), []).append(f)
+    revs = {k: issue_rev(v) for k, v in groups.items()}  # before cards merge their actions
     shown, seen = [], {}
     for f in sorted(findings, key=lambda f: -LEVELS[f["level"]]):
         k = issue_key(f["key"])
@@ -1291,7 +1303,7 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
         if i["status"] in OPEN:
             shown.append(f)
         f.update({"issue": i["n"], "status": i["status"], "status_t": i["t"], "by": i["by"], "why": i["why"],
-                  "temp": i["temp"], "times": i["times"], "can_accept": i["can_accept"], "can_later": i["can_later"]})
+                  "temp": i["temp"], "times": i["times"], "can_accept": i["can_accept"], "can_later": i["can_later"], "rev": revs[k]})
 
     drop = []
     for k, i in by_key.items():
@@ -1344,6 +1356,14 @@ def edit_ignore(add=(), drop=()):
         save_json(path, cfg)
 
 
+def issue_ref(text):
+    """HK-12 or HK-12@rev (the version the user saw): returns (12, rev or None)."""
+    num, _, rev = str(text).partition("@")
+    if rev and not re.fullmatch(r"[0-9a-f]{12}", rev):
+        sys.exit(f"not an issue version: {printable(rev)[:40]}")
+    return issue_number(num), rev or None
+
+
 def issue_number(text):
     m = re.fullmatch(r"(?:HK-)?([0-9]{1,9})", str(text).strip(), re.I)
     if not m:
@@ -1367,8 +1387,9 @@ def accept_change(f):
     save_json(STATE / "baseline.json", base)
 
 
-def decide(numbers, status, by, why="", token=None):
-    """Settle issues. All of them, or none when one can't be."""
+def decide(numbers, status, by, why="", token=None, revs=None):
+    """Settle issues. All of them, or none when one can't be.
+    revs: {number: issue_rev} as the user saw them; a changed or vanished issue refuses them all."""
     with locked():
         cfg = config()
         db = load_issues()
@@ -1388,6 +1409,9 @@ def decide(numbers, status, by, why="", token=None):
             if not i:
                 sys.exit(f"HK-{n} is not known")
             found = current.get(i["key"], [])
+            if revs and revs.get(n) and issue_rev(found) != revs[n]:
+                build_report(cfg)  # so the panel shows what is there now
+                sys.exit(f"HK-{n} changed since you saw it; look at it again")
             changes = [f for f in found if any(a["kind"] in ACCEPT_KINDS for a in f["actions"])]
             fkey = i.get("fkey", i["key"])
             if status == "accepted" and not changes and (fkey.startswith(NO_IGNORE) or fkey == "disk:root:warn"):
@@ -2069,7 +2093,8 @@ def main(argv):
     elif cmd in ("ignore", "unignore") and len(argv) >= 3:
         set_ignore(argv[2], cmd == "ignore")
     elif cmd == "set" and len(argv) >= 4 and argv[2] in SET_WORDS:
-        decide([issue_number(x) for x in argv[3:]], SET_WORDS[argv[2]], "you")
+        refs = [issue_ref(x) for x in argv[3:]]
+        decide([n for n, _ in refs], SET_WORDS[argv[2]], "you", revs={n: r for n, r in refs if r})
     elif cmd == "reply" and len(argv) >= 5 and argv[4] in SET_WORDS:
         for n, status in decide([issue_number(x) for x in argv[3].split(",")], SET_WORDS[argv[4]], "agent",
                                 " ".join(argv[5:]), token=argv[2]):

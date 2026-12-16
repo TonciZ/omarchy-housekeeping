@@ -374,6 +374,46 @@ class Issues(IssueCase):
         self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {"file:/x/.bashrc": "abc"})
         self.assertEqual(self.shown(), [])
 
+    def card(self, key):
+        return next(f for f in hk.load_json(hk.STATE / "report.json", {})["findings"] if f["key"] == key)
+
+    def test_accept_only_what_was_shown(self):
+        """Review #18559: a second press must not accept a change that came in after the first."""
+        one = hk.finding("left:npm", "warn", "Left running", "npm left running", ref="1:1",
+                         actions=[{"kind": "accept-known", "path": "/x/a", "value": "s1", "label": "Accept"}])
+        self.check("hourly", one)
+        n, seen = self.issue("left:npm")["n"], self.card("left:npm")["rev"]
+        two = hk.finding("left:npm", "warn", "Left running", "npm left running", ref="2:2",
+                         actions=[{"kind": "accept-known", "path": "/x/b", "value": "s2", "label": "Accept"}])
+        self.check("hourly", one, two)  # a refresh between the two presses
+        with mock.patch.object(hk, "file_stamp", side_effect=lambda p: {"/x/a": "s1", "/x/b": "s2"}[p]):
+            with self.assertRaises(SystemExit):
+                hk.main(["hk", "set", "good", f"HK-{n}@{seen}"])
+            self.assertEqual(hk.load_json(hk.STATE / "known.json", {}), {})
+            self.assertEqual(self.issue("left:npm")["status"], "open")
+            hk.main(["hk", "set", "good", f"HK-{n}@{self.card('left:npm')['rev']}"])
+        self.assertEqual(hk.load_json(hk.STATE / "known.json", {}), {"/x/a": "s1", "/x/b": "s2"})
+
+    def test_accept_refuses_the_whole_list_when_one_changed(self):
+        self.check("hourly", self.SPAM, self.STARTUP)
+        spam, start = self.issue("spam:a.service")["n"], self.issue(self.STARTUP["key"])["n"]
+        refs = [f"{spam}@{self.card('spam:a.service')['rev']}", f"{start}@{'0' * 12}"]
+        with self.assertRaises(SystemExit):
+            hk.main(["hk", "set", "good", *refs])
+        self.assertEqual(self.issue("spam:a.service")["status"], "open")
+        self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
+        for bad in (f"{spam}@nothex", f"{spam}@abc"):
+            with self.assertRaises(SystemExit):
+                hk.main(["hk", "set", "good", bad])
+
+    def test_accept_refuses_an_issue_that_is_gone(self):
+        self.check("hourly", self.STARTUP)
+        n, rev = self.issue(self.STARTUP["key"])["n"], self.card(self.STARTUP["key"])["rev"]
+        self.check("hourly")
+        with self.assertRaises(SystemExit):
+            hk.main(["hk", "set", "good", f"{n}@{rev}"])
+        self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
+
     def test_startup_changes_are_never_ignored(self):
         self.check("hourly", self.STARTUP)
         n = self.issue(self.STARTUP["key"])["n"]

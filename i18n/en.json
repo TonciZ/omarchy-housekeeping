@@ -76,6 +76,7 @@
   "keysWindow": "Tab/↑↓ move   Enter press   1–5 tabs   Esc close",
   "accept": "Accept",
   "accepted": "Accepted",
+  "listChanged": "This changed since you looked: check it, then press again",
   "acceptedOne": "%1 ignored for good",
   "acceptN": "Accept all %1",
   "later": "Not now",
