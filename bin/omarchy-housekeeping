@@ -10,7 +10,9 @@
   omarchy-housekeeping issues [all] list the numbered issues to decide (all: the settled ones too)
   omarchy-housekeeping set STATUS N..  settle issues: good (ignore for good), later (for now),
                                     fixed, gone, open (the widget). N@REV: only if the issue
-                                    is still the version REV that was shown, else nothing changes
+                                    is still the version REV that was shown, else nothing changes.
+                                    good on a startup change or unknown program needs @REV:
+                                    without it, it prints the change and the command to use
   omarchy-housekeeping agent N..    show those issues as a prompt; send it to the default coding
                                     agent, or copy it, only on your answer (the widget)
   omarchy-housekeeping reply TOKEN N[,N] STATUS "why"   how that agent reports back; only for the
@@ -142,9 +144,13 @@ def save_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # a full disk: leave no half files behind
+        raise
 
 
 @contextmanager
@@ -379,10 +385,12 @@ def cgroup_units():
 def btrfs_unallocated():
     """Space btrfs can still hand out as new chunks; `df` can't see when this runs out."""
     base = Path("/sys/fs/btrfs")
-    if not base.exists():
+    src = [x.split(" - ")[1].split()[1] for x in read("/proc/self/mountinfo").splitlines() if x.split()[4] == "/"]
+    dev = os.path.basename(os.path.realpath(src[-1])) if src else ""
+    if not base.exists() or not dev:
         return None
     for fs in base.iterdir():
-        if fs.name == "features" or not (fs / "allocation").exists():
+        if not (fs / "devices" / dev).exists() or not (fs / "allocation").exists():
             continue
         size = sum(int(read(d / "size") or 0) * 512 for d in (fs / "devices").iterdir())
         used = sum(int(read(fs / "allocation" / t / "disk_total") or 0) for t in ("data", "metadata", "system"))
@@ -575,7 +583,7 @@ def check_quick(cfg, errors):
         # running hot streaks, or a building alert would start over and the list would go empty.
         old = load_json(STATE / "section-quick.json", {})
         top = old.get("top_cpu", [])
-        findings += [f for f in old.get("findings", []) if f["key"].startswith("cpu:")]
+        findings += [f for f in old.get("findings", []) if f["key"].startswith(("cpu:", "loop:"))]
         cpu_pct = old.get("cpu_pct")
         sample = {k: prev[k] for k in ("mono", "units", "hot", "proc_cpu", "cpu_busy", "cpu_total") if k in prev}
     else:
@@ -761,6 +769,22 @@ PERSIST_DIRS = ["~/.config/omarchy/hooks", "~/.config/systemd/user", "~/.config/
 PACKAGED = ("/usr/lib/", "/usr/share/", "/usr/bin/")
 
 
+def startup_files(d, above=()):
+    """Everything below a startup folder, linked folders included (dotfiles managers link whole
+    folders). Not into packaged ones (they change with every update), loops, or a parent of HOME."""
+    real = os.path.realpath(d)
+    if real in above or (os.path.islink(d) and ((real + "/").startswith(PACKAGED) or HOME.is_relative_to(real))):
+        return
+    try:
+        items = sorted(Path(d).iterdir())
+    except OSError:
+        return
+    for p in items:
+        yield p
+        if p.is_dir():
+            yield from startup_files(p, (*above, real))
+
+
 def persistence_state():
     """Every way something can make itself run again: enabled units, startup files and their
     contents, cron, and scripts in ~/.local/bin that hide a system command."""
@@ -786,12 +810,8 @@ def persistence_state():
     for f in PERSIST_FILES:
         add_file(expand(f))
     for d in PERSIST_DIRS:
-        d = expand(d)
-        try:
-            for p in sorted(d.rglob("*")) if d.is_dir() else []:
-                add_file(p)
-        except OSError:
-            pass
+        for p in startup_files(expand(d)):
+            add_file(p)
     for scope in ("--system", "--user"):
         for line in run(["systemctl", scope, "list-unit-files", "--state=enabled", "--no-legend", "--plain"]).splitlines():
             if line.split():
@@ -843,6 +863,10 @@ def check_persistence():
     base_path = STATE / "baseline.json"
     current = persistence_state()
     base = load_json(base_path, None)
+    if not isinstance(base, dict) and base_path.exists():
+        # Damaged: starting over quietly would accept every change that is waiting.
+        return [finding("error:baseline", "warn", "Housekeeping", "The list of known startup files can't be read",
+                        f"{tilde(base_path)} is damaged. Check your startup files, then delete it to start a new list.")]
     root_known = current.pop("__root_persist__", None)
     if base is None:
         save_json(base_path, current)
@@ -985,7 +1009,7 @@ def du_size(path):
 
 def downloads_dir():
     d = run(["xdg-user-dir", "DOWNLOAD"]).strip()
-    return Path(d) if d and d != str(HOME) else HOME / "Downloads"
+    return Path(d) if d and Path(d) != HOME else HOME / "Downloads"  # "$HOME/" means: no such folder
 
 
 def find_files(cfg, tests, top=None):
@@ -1266,7 +1290,8 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
         k = issue_key(f["key"])
         if k in seen:  # the same problem twice (two leftovers of one command): one card, all buttons
             first = seen[k]
-            first["actions"] = first["actions"] + [a for a in f["actions"] if a not in first["actions"]]
+            have = [{x: v for x, v in a.items() if x != "fid"} for a in first["actions"]]
+            first["actions"] = first["actions"] + [{**a, "fid": f["id"]} for a in f["actions"] if a not in have]
             first["more"] = first.get("more", 0) + 1
             continue
         seen[k] = f
@@ -1279,6 +1304,9 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
         i.update({"title": f["title"], "detail": f["detail"], "level": f["level"], "section": f["section"],
                   "fkey": f["key"], "period": f.get("period"), "last": now})
         accepts = any(a["kind"] in ACCEPT_KINDS for a in f["actions"])
+        if accepts and i["status"] in ("asked", "answered") and i.get("rev", revs[k]) != revs[k]:
+            settle(i, "open", "check", "It changed since the agent was asked")
+        i["rev"] = revs[k]
         i["can_later"] = f["ignorable"]
         i["can_accept"] = accepts or (f["ignorable"] and f["key"] != "disk:root:warn")
         status = i["status"]
@@ -1353,7 +1381,7 @@ def edit_ignore(add=(), drop=()):
     new += [k for k in dict.fromkeys(add) if k not in new]
     if new != old:
         cfg["ignore"] = new
-        save_json(path, cfg)
+        save_json(os.path.realpath(path), cfg)  # a linked settings file (dotfiles) stays a link
 
 
 def issue_ref(text):
@@ -1413,6 +1441,12 @@ def decide(numbers, status, by, why="", token=None, revs=None):
                 build_report(cfg)  # so the panel shows what is there now
                 sys.exit(f"HK-{n} changed since you saw it; look at it again")
             changes = [f for f in found if any(a["kind"] in ACCEPT_KINDS for a in f["actions"])]
+            if status == "accepted" and by == "you" and changes and not (revs and revs.get(n)):
+                # No version given (typed by hand, or a panel from before 1.4.1): say what it is now.
+                build_report(cfg)
+                sys.exit("\n".join([f"HK-{n} is a startup change or an unknown program, not accepted yet:"]
+                                   + [f"  {printable(f['title'])}: {printable(f['detail'])}" for f in changes]
+                                   + [f"To accept this version: omarchy-housekeeping set good {n}@{issue_rev(found)}"]))
             fkey = i.get("fkey", i["key"])
             if status == "accepted" and not changes and (fkey.startswith(NO_IGNORE) or fkey == "disk:root:warn"):
                 sys.exit(f"HK-{n} can't be ignored for good")
@@ -1423,6 +1457,8 @@ def decide(numbers, status, by, why="", token=None, revs=None):
                     for f in changes for a in f["actions"]):
                 sys.exit(f"HK-{n}: the file changed since the check; look at it again")
             chosen.append((i, fkey, changes))
+        if status == "accepted" and any(not c for _, _, c in chosen):
+            edit_ignore()  # stops here when config.json can't be read, before anything is saved
         add, drop, done = [], [], set()
         for i, fkey, changes in chosen:
             listed = [k for k in cfg["ignore"] if issue_key(k) == i["key"]]
@@ -1430,7 +1466,11 @@ def decide(numbers, status, by, why="", token=None, revs=None):
                 # Startup changes and unknown programs are how malware would settle in: an agent
                 # can say what it found, only the user accepts.
                 if by == "agent":
-                    settle(i, "answered", by, why)
+                    asked = ask.get("revs", {}).get(str(i["n"])) if token is not None else None
+                    if asked and asked != issue_rev(current.get(i["key"], [])):
+                        settle(i, "open", "check", "It changed since the agent was asked")
+                    else:
+                        settle(i, "answered", by, why)
                     continue
                 for f in changes:
                     accept_change(f)
@@ -1507,7 +1547,7 @@ def clean_list(cfg, h, d, scan):
     for o in scan.get("orphan_dirs", []):
         if os.path.isdir(o["path"]):
             out.append({"key": f"dir:{o['path']}", "what": f"{o['name']}: maybe left by a removed app",
-                        "detail": f"Check what uses it first. To delete: sudo rm -rf {o['path']}",
+                        "detail": f"Check what uses it first. To delete: sudo rm -rf {shlex.quote(o['path'])}",
                         "size": o["size"], "sudo": True, "pick": None})
     ignore = set(cfg["ignore"])
     return [x for x in out if x["key"] not in ignore]
@@ -1517,8 +1557,12 @@ def collect(cfg):
     """Every finding of the last checks, decided on or not, with the sections they came from."""
     sections = {s: load_json(STATE / f"section-{s}.json", {}) for s in PERIODS}
     findings = []
+    base = load_json(STATE / "baseline.json", {})
+    base = base if isinstance(base, dict) else {}  # damaged: check_persistence says so
     for name, s in sections.items():
         for f in s.get("findings", []):
+            if any(a["kind"] == "accept-baseline" and base.get(a["entry"]) == a["value"] for a in f["actions"]):
+                continue  # accepted while the check that found it was still running
             findings.append({**f, "period": name, "seen": f.get("seen", s.get("t") or 0)})
     up = uptime()
     boot = boot_id()
@@ -1647,7 +1691,7 @@ def render_text(r):
                             ("60", "not used for 60+ days"), ("30", "not used for 30+ days")):
             if u.get(tier):
                 lines.append(f"  {label}: {', '.join(u[tier])}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(printable(x) for x in lines) + "\n"
 
 
 def notify(report, cfg):
@@ -1677,7 +1721,7 @@ def notify(report, cfg):
     if not due or not shutil.which("notify-send") or os.environ.get("HOUSEKEEPING_QUIET"):
         return
     urgent = any(f["level"] == "alert" for f in due)
-    esc = lambda s: re.sub(r"[<>&]", "", s)
+    esc = lambda s: re.sub(r"[<>&]", "", printable(s))
     body = "\n".join(f"• {esc(f['title'])}" for f in due[:5])
     if len(due) > 5:
         body += f"\n…and {len(due) - 5} more"
@@ -1731,13 +1775,15 @@ def kill(pid, start):
         os.close(fd)
 
 
-def act(fid, index):
+def act(fid, index, shown=None):
     """Look the finding up by its id (positions change on every rebuild), check it again, act."""
     report = load_json(STATE / "report.json", {})
     f = next((x for x in report.get("findings", []) if x.get("id") == fid), None)
     if not f or not 0 <= index < len(f["actions"]):
         sys.exit("that finding is gone; the report has changed")
     action = f["actions"][index]
+    if shown is not None and json.loads(shown) != action:
+        sys.exit("this changed since you saw it; look at it again")
     kind = action["kind"]
 
     if kind == "kill":
@@ -1761,6 +1807,9 @@ def act(fid, index):
                 return
             sys.exit("refusing: not a folder directly inside ~/.cache")
         shutil.rmtree(target, ignore_errors=True)
+        left = du_size(str(target)) if target.is_dir() else 0
+        if left >= config()["cache_dir_offer_mb"] * MB:
+            sys.exit(f"{human(left)} could not be deleted (read-only folders inside?)")
         forget_cache(name)
     elif kind == "terminal":
         cmd = TERMINAL_CMDS.get(action["cmd"])
@@ -1774,14 +1823,15 @@ def act(fid, index):
                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
     elif kind in ACCEPT_KINDS:
-        decide([f["issue"]], "accepted", "you")
-        return
+        with locked():  # only a panel from before 1.4.0 asks this way, and it can't say what it showed
+            build_report(config())
+        sys.exit("the plugin was updated; look at this again, then accept it")
     elif kind in ("open", "log"):
         return  # handled by the widget (opens a row, or the log in a terminal)
     else:
         sys.exit("unknown action")
     with locked():
-        drop_findings({f["id"]})
+        drop_findings({action.get("fid", f["id"])})
         # Another one of the same kind (a second leftover) keeps the issue open.
         if not any(issue_key(x["key"]) == issue_key(f["key"]) for x in collect(config())[0]):
             db = load_issues()
@@ -1833,11 +1883,11 @@ def clean(keys):
         elif kind == "partial":
             p = Path(arg)
             ok_dirs = (str(HOME) + "/", str(downloads_dir()) + "/")
-            if p.is_file() and not p.is_symlink() and str(p).startswith(ok_dirs):
+            # Checked again now: a download that was resumed since the daily check is in use.
+            if p.is_file() and not p.is_symlink() and str(p).startswith(ok_dirs) and time.time() - p.stat().st_mtime > DAY:
                 p.unlink(missing_ok=True)
         elif kind == "flatpak":
-            subprocess.run(["flatpak", "uninstall", "--user", "--unused", "-y", "--noninteractive"],
-                           capture_output=True, timeout=600)
+            run(["flatpak", "uninstall", "--user", "--unused", "-y", "--noninteractive"], 600)
         elif kind == "pkg":
             steps.append("sudo paccache -rk2 && sudo paccache -ruk0")
         elif kind == "orphans":
@@ -1845,6 +1895,8 @@ def clean(keys):
     if not steps:
         clean_done(sizes)
         return
+    with locked():
+        build_report(config())  # what went without a password leaves the list now
     done = f"{shlex.quote(str(Path(__file__).resolve()))} clean-done " + " ".join(shlex.quote(x) for x in sizes)
     script = "; ".join(steps) + f"; code=$?; {done}; (exit $code)"
     subprocess.Popen(["omarchy-launch-floating-terminal-with-presentation", script], umask=0o022,
@@ -1919,7 +1971,7 @@ def set_ignore(key, on):
 
 # Control characters (terminal escapes) and bidi overrides could disguise what the preview
 # shows or what the agent reads; a file name can hold any of them.
-UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 def printable(s):
@@ -2005,7 +2057,8 @@ def mark_asked(numbers, token, undo=False):
         if undo:
             db["asks"].pop(token, None)
         else:
-            db.setdefault("asks", {})[token] = {"t": time.time(), "issues": numbers}
+            db.setdefault("asks", {})[token] = {"t": time.time(), "issues": numbers, "revs": {
+                str(n): db["issues"][str(n)].get("rev") for n in numbers if str(n) in db["issues"]}}
         for n in numbers:
             i = db["issues"].get(str(n))
             if i and i["status"] in OPEN:
@@ -2085,7 +2138,7 @@ def main(argv):
         with locked():
             build_report(cfg)
     elif cmd == "act" and len(argv) >= 3:
-        act(argv[2], int(argv[3]) if len(argv) > 3 else 0)
+        act(argv[2], int(argv[3]) if len(argv) > 3 else 0, argv[4] if len(argv) > 4 else None)
     elif cmd == "clean" and len(argv) >= 3:
         clean(argv[2:])
     elif cmd == "clean-done":

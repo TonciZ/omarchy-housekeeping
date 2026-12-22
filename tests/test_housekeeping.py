@@ -370,7 +370,7 @@ class Issues(IssueCase):
         f = hk.load_json(hk.STATE / "report.json", {})["findings"][0]
         self.assertEqual((f["status"], f["why"]), ("answered", "from your shell setup"))
         self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
-        hk.decide([n], "accepted", "you")
+        hk.decide([n], "accepted", "you", revs={n: f["rev"]})
         self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {"file:/x/.bashrc": "abc"})
         self.assertEqual(self.shown(), [])
 
@@ -405,6 +405,117 @@ class Issues(IssueCase):
         for bad in (f"{spam}@nothex", f"{spam}@abc"):
             with self.assertRaises(SystemExit):
                 hk.main(["hk", "set", "good", bad])
+
+    def test_a_bare_number_never_accepts_a_startup_change(self):
+        """Review #18559: a report from before an update has no versions, so it can't accept one."""
+        self.check("hourly", self.STARTUP, self.SPAM)
+        n, spam = self.issue(self.STARTUP["key"])["n"], self.issue("spam:a.service")["n"]
+        for args in ([str(n)], [str(spam), f"HK-{n}"]):
+            with self.assertRaises(SystemExit) as e:
+                hk.main(["hk", "set", "good", *args])
+        self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
+        self.assertEqual(self.issue("spam:a.service")["status"], "open", "all or none")
+        ref = str(e.exception.code).rsplit(" ", 1)[1]
+        self.assertEqual(ref, f"{n}@{self.card(self.STARTUP['key'])['rev']}")
+        hk.main(["hk", "set", "good", ref])
+        self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {"file:/x/.bashrc": "abc"})
+        hk.main(["hk", "set", "good", str(spam)])  # a plain issue still takes a bare number
+        self.assertEqual(self.issue("spam:a.service")["status"], "accepted")
+
+    def test_act_on_an_old_report_accepts_nothing(self):
+        self.check("hourly", self.STARTUP)
+        for f in ({**self.card(self.STARTUP["key"])}, {k: v for k, v in self.card(self.STARTUP["key"]).items() if k not in ("rev", "issue")}):
+            hk.save_json(hk.STATE / "report.json", {"findings": [f]})
+            with self.assertRaises(SystemExit):
+                hk.act(f["id"], 0)
+            self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
+            self.assertIn("rev", self.card(self.STARTUP["key"]), "the report was rebuilt")
+
+    def test_panel_never_sends_a_bare_number(self):
+        """The panel's own functions, run in node on a report from before the update."""
+        node = hk.shutil.which("node")
+        if not node:
+            self.skipTest("needs node")
+        qml = (ROOT / "Panel.qml").read_text()
+
+        def part(start, end):
+            i = qml.index(start)
+            return qml[i:qml.index(end, i) + len(end)]
+        js = "\n".join(part(f"  function {n}(", "\n  }\n") for n in ("refsOf", "confirmed", "isChange", "accept", "arm", "setIssues"))
+        load = part("onLoaded: {", "\n    }\n")[len("onLoaded: "):]
+        js = f"""const sent = [], runner = {{}}, refresher = {{}}, disarm = {{restart() {{}}}}, strings = {{t: k => k}}
+{js}
+const root = {{refsOf, confirmed, isChange, accept, arm, setIssues, armedKey: "", setStatus() {{}}, scanFinished() {{}}, runTool: a => sent.push(a)}}
+const load = t => {{ const text = () => t; {load} }}
+const go = f => {{ load(JSON.stringify({{findings: [f]}})); f = root.report.findings[0]; accept(f, "k"); accept(f, "k") }}
+const f = {{issue: 7, can_accept: true, actions: [{{kind: "accept-known"}}]}}
+go(f); const old = [sent.length, refresher.running]; go({{...f, rev: "abc"}})
+console.log(JSON.stringify([old, sent]))"""
+        out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout or "null"), [[0, True], [["set", "good", "7@abc"]]], out.stderr)
+
+    def test_a_file_name_that_is_not_text_does_not_break_the_report(self):
+        self.check("hourly", {**self.STARTUP, "title": "New: caf\udce9.txt\x1b[31m"})
+        text = (hk.STATE / "report.txt").read_text()
+        self.assertIn("New: caf", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_stop_refuses_an_action_that_changed_since_it_was_shown(self):
+        old, new = ({"kind": "kill", "pid": pid, "start": 1, "label": "Stop"} for pid in (111, 222))
+        hk.save_json(hk.STATE / "report.json", {"findings": [{"id": "x", "issue": 1, "key": "cpu:x", "actions": [new]}]})
+        with mock.patch.object(hk.os, "pidfd_open", side_effect=AssertionError("it went for the process")):
+            with self.assertRaises(SystemExit) as e:
+                hk.main(["hk", "act", "x", "0", json.dumps(old)])
+        self.assertIn("changed", str(e.exception.code))
+
+    def test_a_damaged_startup_list_is_reported_not_replaced(self):
+        for text in ("", "[]", '{"file:/x'):
+            (hk.STATE / "baseline.json").write_text(text)
+            with mock.patch.object(hk, "persistence_state", return_value={"file:/evil": "1", "__root_persist__": None}):
+                self.assertEqual([f["key"] for f in hk.check_persistence()], ["error:baseline"])
+            hk.collect(dict(hk.DEFAULTS))
+            self.assertEqual((hk.STATE / "baseline.json").read_text(), text)
+
+    def test_startup_files_in_linked_folders_are_watched(self):
+        root = Path(TMP) / "linked"
+        watched, real = root / "watched", root / "dotfiles"
+        watched.mkdir(parents=True)
+        real.mkdir()
+        (real / "env").write_text("a")
+        (real / "loop").symlink_to(watched)
+        (watched / "env.d").symlink_to(real)
+        (watched / "home").symlink_to(hk.HOME)
+        with mock.patch.object(hk, "PERSIST_DIRS", [str(watched)]), mock.patch.object(hk, "run", return_value=""):
+            before = hk.persistence_state()
+            (real / "env").write_text("b")
+            after = hk.persistence_state()
+        key = f"file:{hk.tilde(watched / 'env.d' / 'env')}"
+        self.assertIn(key, before)
+        self.assertEqual([k for k in after if after[k] != before[k]], [key])
+        self.assertFalse([k for k in before if "/home/" in k.split("watched", 1)[-1]])
+
+    def test_a_linked_settings_file_stays_a_link(self):
+        real = Path(TMP) / "tracked-config.json"
+        real.write_text("{}")
+        (hk.CONFIG / "config.json").symlink_to(real)
+        hk.edit_ignore(["spam:a.service"])
+        self.assertTrue((hk.CONFIG / "config.json").is_symlink())
+        self.assertEqual(json.loads(real.read_text())["ignore"], ["spam:a.service"])
+
+    def test_a_switched_off_download_folder_is_not_the_home_folder(self):
+        for out in (f"{hk.HOME}\n", f"{hk.HOME}/\n"):
+            with mock.patch.object(hk, "run", return_value=out):
+                self.assertEqual(hk.downloads_dir(), hk.HOME / "Downloads")
+
+    def test_a_download_that_was_resumed_is_kept(self):
+        part = hk.HOME / "big.iso.part"
+        part.write_text("x")
+        for age, kept in ((60, True), (2 * hk.DAY, False)):
+            hk.os.utime(part, (self.now - age,) * 2)
+            row = {"key": f"partial:{part}", "size": 1, "pick": True}
+            with mock.patch.object(hk, "current_clean_list", return_value=[row]), mock.patch.object(hk, "clean_done"):
+                hk.clean([row["key"]])
+            self.assertEqual(part.exists(), kept)
 
     def test_accept_refuses_an_issue_that_is_gone(self):
         self.check("hourly", self.STARTUP)

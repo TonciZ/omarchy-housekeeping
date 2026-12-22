@@ -183,9 +183,9 @@ Panel {
   // Two presses, like every other delete: "Clean 20 GB", then "Delete 20 GB?".
   function cleanNow() {
     if (!root.chosen.length || runner.running) return
-    if (root.armedKey !== "clean") { root.armedKey = "clean"; disarm.restart(); return }
-    root.armedKey = ""
     var keys = root.chosen.map(function(x) { return x.key })
+    if (!root.confirmed("clean", JSON.stringify(keys))) return
+    root.armedKey = ""
     root.runTool(["clean"].concat(keys), root.chosenSudo ? strings.t("finishInTerminal") : "")
     root.picks = ({})
   }
@@ -210,12 +210,10 @@ Panel {
     if (!action) return
     if (action.kind === "log") { root.openLog(action); return }  // read-only: one press
     if (runner.running) return
-    if (root.needsConfirm(action.kind) && root.armedKey !== key) {
-      root.arm(key)
-      return
-    }
+    var shown = JSON.stringify(action)
+    if (root.needsConfirm(action.kind) && !root.confirmed(key, fid + " " + shown)) return
     root.armedKey = ""
-    root.runTool(["act", fid, String(index)], strings.t("done"))
+    root.runTool(["act", fid, String(index), shown], strings.t("done"))
   }
   // The last 300 lines of a service's log in a terminal. The command is built here from the fields,
   // never taken from report.json as a string, and each word is quoted: the launcher runs it in bash.
@@ -236,7 +234,7 @@ Panel {
   }
   // Each issue with the version the user sees, so the tool refuses one that changed meanwhile.
   function refsOf(list) {
-    return list.map(function(f) { return f.rev ? f.issue + "@" + f.rev : String(f.issue) }).sort().join(" ")
+    return list.map(function(f) { return f.issue + "@" + f.rev }).sort().join(" ")
   }
   // Two presses on the same list. True on the second press if nothing changed; a changed list
   // arms again with the new one, so it can only be accepted after it has been seen.
@@ -431,13 +429,26 @@ Panel {
     onFileChanged: reload()
     onLoaded: {
       try {
-        root.report = JSON.parse(text())
+        var r = JSON.parse(text())
+        // A report from before an update has no versions: nothing in it can be accepted. Build a new one.
+        var old = (r.findings || []).filter(function(f) { return !f.rev })
+        old.forEach(function(f) { f.can_accept = false })
+        root.report = r
         root.reportBroken = false
+        if (old.length && !refresher.tried) { refresher.tried = true; refresher.running = true }
+        else if (!old.length) refresher.tried = false
         root.scanFinished()
       } catch (e) {
         root.reportBroken = true
       }
     }
+  }
+
+  Process {
+    id: refresher
+    property bool tried: false
+    environment: ({ MALLOC_CONF: null })
+    command: [root.tool, "report"]
   }
 
   Process {

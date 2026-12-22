@@ -17,7 +17,8 @@ Nothing should eat CPU, RAM, disk or the log unnoticed.
   fast, and programs that write thousands of log lines an hour.
 - **Network.** New ports that the network can reach.
 - **Startup changes.** New autostart entries, systemd units, pacman hooks, shell startup
-  files, SSH keys and scripts in `~/.local/bin` that hide a system command.
+  files, SSH keys and scripts in `~/.local/bin` that hide a system command. Folders
+  linked into those places (by a dotfiles manager) are watched too.
 - **Wrong place.** New files or folders straight in your home folder.
 - **Disk.** Disk space, btrfs running out of room for new blocks, big new files.
 - **Biggest folders.** Which folders in your home hold the most space, measured once a day.

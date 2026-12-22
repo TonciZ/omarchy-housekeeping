@@ -17,10 +17,13 @@ if [[ -e /usr/local/bin/omarchy-housekeeping-root || -e /etc/systemd/system/omar
   echo "Removing the system part (needs sudo)..."
   sudo systemctl disable --now omarchy-housekeeping-usage.timer 2>/dev/null
   sudo systemctl disable --now omarchy-housekeeping-accounting.service 2>/dev/null  # left by versions before 1.0.2
-  sudo rm -f /usr/local/bin/omarchy-housekeeping-root /etc/systemd/system/omarchy-housekeeping-*
-  sudo rm -rf /var/lib/omarchy-housekeeping
-  sudo systemctl daemon-reload
-  echo "Removed the system part."
+  if sudo rm -f /usr/local/bin/omarchy-housekeeping-root /etc/systemd/system/omarchy-housekeeping-* &&
+     sudo rm -rf /var/lib/omarchy-housekeeping; then
+    sudo systemctl daemon-reload
+    echo "Removed the system part."
+  else
+    echo "The system part is still installed: run this again to remove it." >&2
+  fi
 fi
 
 if [[ "${1:-}" == "--purge" ]]; then
