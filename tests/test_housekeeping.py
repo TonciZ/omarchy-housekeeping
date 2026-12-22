@@ -343,7 +343,7 @@ class Issues(IssueCase):
     def test_agent_settles_ten_in_one_go(self):
         self.check("hourly", *[hk.finding(f"spam:s{k}.service", "warn", "Logs", f"s{k}") for k in range(10)])
         n = [self.issue(f"spam:s{k}.service")["n"] for k in range(10)]
-        hk.decide(n, "accepted", "you")
+        hk.decide(n[6:], "accepted", "you")
         token = self.ask(*n)
         hk.main(["hk", "reply", token, f"HK-{n[0]},HK-{n[1]}", "fixed", "stopped", "the service"])
         hk.main(["hk", "reply", token, ",".join(map(str, n[2:5])), "good", "normal"])
@@ -351,7 +351,7 @@ class Issues(IssueCase):
         got = [self.issue(f"spam:s{k}.service") for k in range(10)]
         self.assertEqual([i["status"] for i in got], ["fixed"] * 2 + ["accepted"] * 3 + ["later"] + ["accepted"] * 4)
         self.assertEqual((got[0]["by"], got[0]["why"]), ("agent", "stopped the service"))
-        self.assertEqual(len(hk.config()["ignore"]), 7, "fixed and for-now ones left the ignore list")
+        self.assertEqual(len(hk.config()["ignore"]), 7, "three from the agent, four of the user")
 
     def test_agent_answers_only_what_it_was_asked(self):
         self.check("hourly", self.SPAM, self.FILE)
@@ -516,6 +516,48 @@ console.log(JSON.stringify([old, sent]))"""
             with mock.patch.object(hk, "current_clean_list", return_value=[row]), mock.patch.object(hk, "clean_done"):
                 hk.clean([row["key"]])
             self.assertEqual(part.exists(), kept)
+
+    def test_an_agents_gone_answers_a_startup_change(self):
+        """It used to reopen at the next check, 50 times out of 50."""
+        self.check("hourly", self.STARTUP)
+        n = self.issue(self.STARTUP["key"])["n"]
+        hk.decide([n], "gone", "agent", "a normal shell line")
+        self.check("hourly", self.STARTUP)
+        self.assertEqual(self.issue(self.STARTUP["key"])["status"], "answered")
+        self.assertEqual(hk.load_json(hk.STATE / "baseline.json", {}), {})
+
+    def test_an_agent_never_lifts_ignored_for_good(self):
+        self.check("hourly", self.SPAM)
+        n = self.issue("spam:a.service")["n"]
+        hk.main(["hk", "set", "good", str(n)])
+        for status in ("gone", "fixed", "later", "open"):
+            hk.decide([n], status, "agent", "looked at it")
+            self.check("hourly", self.SPAM)
+            self.assertEqual(self.issue("spam:a.service")["status"], "accepted", status)
+        self.assertEqual(self.issue("spam:a.service")["events"][-1]["by"], "agent")
+
+    def test_sparse_files_count_what_they_use(self):
+        d = Path(TMP) / "sparse" / "sub"
+        d.mkdir(parents=True)
+        with open(d / "disk.img", "wb") as f:
+            f.truncate(5 * hk.GB)
+        self.assertLess(hk.du_children(str(d.parent))[str(d)], hk.MB)
+        self.assertLess(hk.du_size(str(d)), hk.MB)
+
+    def test_boot_and_system_packages_are_never_called_unused(self):
+        out = {"-Qeq": "limine\nbtrfs-progs\nneeded\ndaemon\ngame\n", "-Qetq": "limine\nbtrfs-progs\ndaemon\ngame\n",
+               "-Ql": "daemon /usr/lib/systemd/system/daemon.service\ngame /usr/bin/game\ngame /usr/lib/systemd/\n"}
+        with mock.patch.object(hk, "run", side_effect=lambda cmd, *a: out[cmd[1]]):
+            self.assertEqual(hk.system_packages(), {"limine", "btrfs-progs", "needed", "daemon"})
+
+    def test_a_new_install_does_not_say_a_check_stopped(self):
+        (hk.STATE / "since.json").unlink(missing_ok=True)
+        for f in hk.STATE.glob("section-*.json"):
+            f.unlink()
+        with mock.patch.object(hk, "uptime", return_value=30 * hk.DAY):
+            self.assertEqual([f["key"] for f in hk.collect(dict(hk.DEFAULTS))[0]], [])
+            self.now += 30 * hk.DAY
+            self.assertIn("stale:quick", [f["key"] for f in hk.collect(dict(hk.DEFAULTS))[0]])
 
     def test_accept_refuses_an_issue_that_is_gone(self):
         self.check("hourly", self.STARTUP)

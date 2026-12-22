@@ -78,6 +78,7 @@ Panel {
     : level === "alert" ? Commons.Color.urgent
     : level === "warn" ? Commons.Color.warning : Commons.Color.accent
 
+  readonly property var space: report && report.space ? report.space : []
   readonly property var sectionOrder: ["Load", "Left running", "Services", "Disk", "Logs", "Network", "Autostart", "Security", "Housekeeping"]
   readonly property var sectionIcons: ({
     "Load": "󰓅", "Left running": "󰊠", "Services": "󱑠", "Disk": "󰋊", "Logs": "󰪷",

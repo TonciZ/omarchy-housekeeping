@@ -132,9 +132,9 @@
   "showAll": "Show everything",
   "showDecisions": "Only decisions",
   "logEmpty": "No decisions yet",
-  "unused.never": "Never used",
-  "unused.90": "Not used for 90 days",
-  "unused.60": "Not used for 60 days",
-  "unused.30": "Not used for 30 days",
+  "unused.never": "Not seen running yet",
+  "unused.90": "Not seen for 90 days",
+  "unused.60": "Not seen for 60 days",
+  "unused.30": "Not seen for 30 days",
   "opened": "Opened"
 }

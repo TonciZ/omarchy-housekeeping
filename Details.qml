@@ -75,6 +75,12 @@ FloatingWindow {
     else if (p.y + item.height > flick.contentY + flick.height)
       flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), p.y + item.height - flick.height + Style.space(12))
   }
+  function inView(item) {
+    for (var q = item; q && q !== body; q = q.parent) {}
+    if (!q) return true
+    var p = item.mapToItem(body, 0, 0)
+    return p.y >= flick.contentY - 1 && p.y + Math.min(item.height, flick.height) <= flick.contentY + flick.height + 1
+  }
   onTabChanged: { flick.contentY = 0; host.armedKey = "" }
 
   FileView {
@@ -115,7 +121,10 @@ FloatingWindow {
     Keys.onPressed: function(event) {
       if (event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter && event.key !== Qt.Key_Space) return
       event.accepted = true
-      if (!event.isAutoRepeat && enabledNow) ctl.pressed()
+      if (event.isAutoRepeat || !enabledNow) return
+      // Scrolled out of view: only bring it back, so nothing is asked or confirmed off screen.
+      if (win.inView(ctl)) ctl.pressed()
+      else win.reveal(ctl)
     }
     Rectangle {
       anchors.fill: parent
@@ -315,7 +324,7 @@ FloatingWindow {
     anchors.fill: parent
     focus: true
     Keys.onPressed: function(event) {
-      var at = win.activeFocusItem
+      var at = scope.Window.activeFocusItem
       if (event.key === Qt.Key_Escape) win.visible = false
       else if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
         var next = at ? at.nextItemInFocusChain(event.key === Qt.Key_Down) : null

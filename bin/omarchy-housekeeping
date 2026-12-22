@@ -674,7 +674,8 @@ def du_children(path, exclude=()):
     path = expand(path)
     if not path.exists():
         return {}
-    cmd = ["nice", "-n", "19", "ionice", "-c", "3", "du", "-x", "-b", "--max-depth=1", str(path)]
+    # Space really used (-B1), not the length files claim (-b): a sparse file is mostly holes.
+    cmd = ["nice", "-n", "19", "ionice", "-c", "3", "du", "-x", "-B1", "--max-depth=1", str(path)]
     cmd += [f"--exclude={e}" for e in exclude]
     sizes = {}
     for line in run(cmd, 300).splitlines():
@@ -905,7 +906,7 @@ def check_hourly(cfg, errors):
     sizes = {}
     for d in cfg["growth_dirs"]:
         sizes.update(guarded(f"du {d}", errors, du_children, d) or {})
-    hist = [h for h in load_json(STATE / "sizes.json", []) if now - h["t"] < 26 * 3600]
+    hist = [h for h in load_json(STATE / "sizes.json", []) if now - h["t"] < 26 * 3600 and h.get("disk")]  # not the claimed sizes kept before 1.4.3
     old = min(hist, key=lambda h: abs(now - h["t"] - DAY)) if hist else None
     roots = {str(expand(d)) for d in cfg["growth_dirs"]}
     if old and now - old["t"] > 3 * 3600:
@@ -916,7 +917,7 @@ def check_hourly(cfg, errors):
                 findings.append(finding(f"grow:{p}", "warn", "Disk", f"{short(p)} grew {human(grew)}",
                                         f"{tilde(p)}: in {span:.0f} hours, now {human(size)}. Something keeps writing here.",
                                         cache_actions(p, size, cfg), resource="disk"))
-    hist.append({"t": now, "sizes": sizes})
+    hist.append({"t": now, "sizes": sizes, "disk": True})
     save_json(STATE / "sizes.json", hist)
     for p, size in sizes.items():
         if p.startswith(str(expand("~/.local/state")) + "/") and size >= cfg["big_state_gb"] * GB:
@@ -1001,7 +1002,7 @@ def cache_actions(path, size, cfg):
 
 
 def du_size(path):
-    out = run(["du", "-sb", path], 120).split()
+    out = run(["du", "-s", "-B1", path], 120).split()
     return int(out[0]) if out and out[0].isdigit() else 0
 
 
@@ -1045,6 +1046,22 @@ def pkg_binaries():
     return explicit, bins
 
 
+# Used at boot, by the system or by hand once a year: "never seen running" says nothing about them.
+BOOT_PACKAGES = re.compile(r"^(limine|grub|refind|syslinux|systemd|efi|sbctl|shim|mkinitcpio|dracut|linux|base|sudo|"
+                           r"snapper|cryptsetup|lvm2|mdadm|dosfstools|e2fsprogs|ntfs-3g|exfatprogs|sddm|greetd)|-(progs|ucode)$")
+
+
+def system_packages():
+    """Explicitly installed packages that others need, or that bring a service, a boot or a pacman hook."""
+    explicit = set(run(["pacman", "-Qeq"]).split())
+    keep = (explicit - set(run(["pacman", "-Qetq"]).split())) | {p for p in explicit if BOOT_PACKAGES.search(p)}
+    for line in run(["pacman", "-Ql"] + sorted(explicit), 120).splitlines():
+        pkg, _, path = line.partition(" ")
+        if not path.endswith("/") and path.startswith(("/usr/lib/systemd/", "/usr/lib/initcpio/", "/usr/share/libalpm/hooks/", "/boot/")):
+            keep.add(pkg)
+    return keep
+
+
 def omarchy_base():
     base = set()
     for f in Path("/usr/share/omarchy/install").glob("*.packages"):
@@ -1076,7 +1093,7 @@ def check_usage(cfg):
         return max((max(seen.get(n, 0), seen.get(n[:15], 0) if len(n) > 15 else 0) for n in names), default=0)
 
     explicit, bins = pkg_binaries()
-    keep = omarchy_base()
+    keep = omarchy_base() | system_packages()
     for app in run(["flatpak", "list", "--app", "--columns=application"]).split():
         bins[f"flatpak:{app}"] = {f"flatpak:{app}", app.split(".")[-1].lower()}
     for line in run(["snap", "list"]).splitlines()[1:]:
@@ -1462,7 +1479,8 @@ def decide(numbers, status, by, why="", token=None, revs=None):
         add, drop, done = [], [], set()
         for i, fkey, changes in chosen:
             listed = [k for k in cfg["ignore"] if issue_key(k) == i["key"]]
-            if status == "accepted" and changes:
+            # An agent's "gone" is an answer too: looking at a startup change does not end it.
+            if changes and (status == "accepted" or (status == "gone" and by == "agent")):
                 # Startup changes and unknown programs are how malware would settle in: an agent
                 # can say what it found, only the user accepts.
                 if by == "agent":
@@ -1481,6 +1499,10 @@ def decide(numbers, status, by, why="", token=None, revs=None):
                 add.append(fkey)
                 settle(i, "accepted", by, why)
                 i["listed"] = True
+                continue
+            if by == "agent" and (listed or i.get("listed")):
+                i["events"].append({"t": time.time(), "status": status, "by": by, "why": printable(why).strip()[:240]})
+                del i["events"][:-20]  # ignored for good by the user: only write the answer down
                 continue
             drop += listed
             i.pop("listed", None)
@@ -1566,11 +1588,15 @@ def collect(cfg):
             findings.append({**f, "period": name, "seen": f.get("seen", s.get("t") or 0)})
     up = uptime()
     boot = boot_id()
+    since = load_json(STATE / "since.json", {}).get("t")  # a check that never ran counts from the first report
+    if not since:
+        since = time.time()
+        save_json(STATE / "since.json", {"t": since})
     for name, data in sections.items():
         for err in data.get("errors", []):
             findings.append(finding(f"error:{name}:{err.split(':', 1)[0]}", "warn", "Housekeeping",
                                     f"Part of the {name} check failed", err[:200]))
-        age = time.time() - (data.get("t") or 0)
+        age = time.time() - (data.get("t") or since)
         # Awake time: the quick and hourly timers pause during suspend, the wall clock doesn't.
         awake = time.monotonic() - data["mono"] if data.get("boot") == boot and data.get("mono") is not None else age
         if awake > 3 * PERIODS[name] and up > 3 * PERIODS[name] + 1800:
@@ -1687,8 +1713,8 @@ def render_text(r):
         lines += ["", f"Program usage, tracked for {u['tracked_days']} days:"]
         if u["tracked_days"] < 30:
             lines.append("  Lists come after 30 days of tracking.")
-        for tier, label in (("never", "never used"), ("90", "not used for 90+ days"),
-                            ("60", "not used for 60+ days"), ("30", "not used for 30+ days")):
+        for tier, label in (("never", "not seen running yet"), ("90", "not seen for 90+ days"),
+                            ("60", "not seen for 60+ days"), ("30", "not seen for 30+ days")):
             if u.get(tier):
                 lines.append(f"  {label}: {', '.join(u[tier])}")
     return "\n".join(printable(x) for x in lines) + "\n"
@@ -2018,7 +2044,8 @@ For each one:
    {tool} reply {token} {first} STATUS "one short line: what it was and what was done"
    STATUS is one of
      fixed   the cause is removed (the next check confirms it, or opens the issue again)
-     gone    you checked, and it is not happening any more
+     gone    you checked, and it is not happening any more; or a startup change that looks fine
+             (that stays on the list with your line, I accept it myself)
      later   I want to ignore it for now
      good    I want to ignore it for good
      open    still undecided; the line says what is missing

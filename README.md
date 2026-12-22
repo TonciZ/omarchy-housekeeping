@@ -120,6 +120,7 @@ that asks for your password. Afterwards the tab shows how much was freed. Folder
 - Cards about a service have **Open log**, which shows its last 300 log lines in a terminal
   (one press, it only reads). A user outside the `wheel` or `systemd-journal` group sees only
   their own services' logs there.
+- What you ignored for good stays ignored: an agent's answer is only written in the log.
 - Startup changes and unknown programs can't be ignored, only accepted by you, since hiding is
   how a malicious program would silence the check. An agent can say it looks fine, but the
   Accept button stays yours.
