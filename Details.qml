@@ -20,7 +20,7 @@ FloatingWindow {
   minimumSize: Qt.size(Style.space(520), Style.space(420))
   onVisibleChanged: if (!visible) dismissed()
 
-  readonly property var tabs: ["decide", "ignored", "log", "clean", "system"]
+  readonly property var tabs: ["decide", "history", "clean", "system"]
   property string tab: "decide"
   property int openIssue: 0
   property bool everything: false  // Log: also what opened and closed by itself
@@ -32,34 +32,107 @@ FloatingWindow {
     return { name: name, items: host.findings.filter(function(f) { return f.section === name }) }
   }).filter(function(s) { return s.items.length > 0 })
     .sort(function(a, b) { return win.worst(b) - win.worst(a) })
+  // Within a section: what one event changed stays together, everything else is on its own.
+  readonly property var blocks: {
+    var out = []
+    sections.forEach(function(s) {
+      host.groups.filter(function(g) { return g.section === s.name }).forEach(function(g, i, all) { out.push({ name: s.name, first: i === 0 || all[i - 1].items.length > 1, items: g.items }) })
+    })
+    return out
+  }
   function worst(s) { return s.items.some(function(f) { return f.level === "alert" }) ? 2 : s.items.some(function(f) { return f.level === "warn" }) ? 1 : 0 }
   readonly property int logMax: 300
   // On a wide screen the content stays a readable column in the middle.
   readonly property real side: Math.max(Style.space(20), (width - Style.space(1000)) / 2)
-  readonly property var log: {
-    var out = []
-    issues.forEach(function(i) {
-      (i.events || []).forEach(function(e) {
-        if (win.everything || (e.by !== "check" && e.status !== "asked")) out.push({ issue: i, e: e })
-      })
+  property string filter: "all"
+  property string query: ""
+  property string openGroup: ""
+  // One row per issue, with where it stands now. What happened to several in the same minute
+  // (one uninstall, one Accept all) is one row; an issue that needs you is never inside one.
+  readonly property var history: {
+    var q = query.toLowerCase()
+    var l = issues.filter(function(i) {
+      if (filter === "everyday" && i.status !== "noted") return false
+      if (filter === "ignored" && !(i.status === "later" || i.listed)) return false
+      if (filter === "decided" && !(i.events || []).some(function(e) { return e.by !== "check" && e.status !== "asked" })) return false
+      return !q || ("hk-" + i.n + " " + i.title + " " + i.detail + " " + i.why).toLowerCase().indexOf(q) >= 0
+    }).sort(function(a, b) { return b.t - a.t || a.n - b.n })
+    var out = [], at = {}
+    l.forEach(function(i) {
+      var k = [i.status, i.by, i.section, win.word(i), Math.floor(i.t / 60)].join("|")
+      if (i.status === "open" || !at[k]) { var g = { key: k, items: [i] }; out.push(g); if (i.status !== "open") at[k] = g }
+      else at[k].items.push(i)
     })
-    out.sort(function(a, b) { return b.e.t - a.e.t })
     return out.slice(0, logMax)
   }
 
   function show(which, issue) {
     win.visible = true
     win.tab = tabs.indexOf(which) >= 0 ? which : "decide"
+    win.focusNumber = 0
     win.openIssue = issue
-    Qt.callLater(win.focusContent)
+    landLater.restart()
   }
-  function focusContent() { scope.forceActiveFocus(); if (!win.openIssue) win.focusTab() }
+  Timer { id: searchLater; interval: 1; onTriggered: search.forceActiveFocus() }
+  function word(i) { var p = String(i.title).indexOf(": "); return p > 0 ? i.title.slice(0, p) : "" }
+  function rest(i) { return host.plain(word(i) ? i.title.slice(word(i).length + 2) : i.title) }
+  Timer { id: landLater; interval: 80; onTriggered: win.focusContent() }
+  function focusContent() { scope.forceActiveFocus(); if (!win.openIssue || !win.focusRow(win.openIssue)) win.focusFirst() }
+  function focusRow(n) {
+    var b = tabRow.children[win.tabs.length - 1]
+    for (var i = 0; b && i < 12 * win.order.length + 12; i++) {
+      b = b.nextItemInFocusChain(true)
+      if (b && b.landing && win.rowOf(b) && win.rowOf(b).number === n) { b.forceActiveFocus(Qt.TabFocusReason); return true }
+    }
+    return false
+  }
   function focusTab() { var b = tabRow.children[win.tabs.indexOf(win.tab)]; if (b) b.forceActiveFocus(Qt.TabFocusReason) }
+  // Land on the first row of the tab, so a, g and x work at once.
+  function focusFirst() {
+    var b = tabRow.children[win.tabs.length - 1]
+    for (var i = 0; b && i < 12; i++) { b = b.nextItemInFocusChain(true); if (b && b.landing) { b.forceActiveFocus(Qt.TabFocusReason); return } }
+    win.focusTab()
+  }
+  function rowOf(item) { for (var q = item; q && q !== body; q = q.parent) if (q.number !== undefined && q.f !== undefined) return q; return null }
+  // a, g and x act on the row the focus is in, and only on what is in view: a closed row opens
+  // first, one that is scrolled away comes back first.
+  function rowKey(key, r) {
+    if (!win.inView(r.headItem)) { win.reveal(r.headItem); return }
+    if (key === Qt.Key_G) { if (host.hasAgent) host.askAgent([r.number]); return }
+    if (!r.f) return
+    if (key === Qt.Key_X) { if (r.f.can_later) host.later(r.f); return }
+    if (!r.f.can_accept) return
+    if (!r.open) { win.openIssue = r.number; return }
+    if (!win.inView(r.acceptItem)) { win.reveal(r.acceptItem); r.acceptItem.forceActiveFocus(Qt.TabFocusReason); return }
+    host.accept(r.f, "accept|" + r.number)
+  }
+  // Every refresh builds the rows again: the focus returns to the same issue, or to the one that
+  // took its place.
+  property int focusNumber: 0
+  property int focusAt: 0
+  readonly property var order: tab === "decide" ? [].concat.apply([], blocks.map(function(b) { return b.items.map(function(f) { return f.issue }) })) : []
+  function remember(item) {
+    var r = rowOf(item)
+    focusNumber = r ? r.number : 0
+    if (r && order.indexOf(focusNumber) >= 0) focusAt = order.indexOf(focusNumber)
+  }
+  onOrderChanged: if (visible && focusNumber) refocus.restart()
+  Timer {
+    id: refocus
+    interval: 60
+    onTriggered: {
+      var now = scope.Window.activeFocusItem
+      if (win.tab !== "decide" || (now && win.rowOf(now))) return
+      var want = win.order.indexOf(win.focusNumber) >= 0 ? win.focusNumber : win.order[Math.min(win.focusAt, win.order.length - 1)]
+      if (!want || !win.focusRow(want)) win.focusTab()
+    }
+  }
   function issueOf(n) { return issues.filter(function(i) { return i.n === n })[0] || null }
   function day(t) { return new Date(t * 1000).toLocaleString(Qt.locale(Commons.I18n.formatLocale), "d MMM yyyy, HH:mm") }
   function statusText(i) {
     if (i.status === "later" && i.until) return host.t("status.laterUntil").arg(new Date(i.until * 1000).toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "d MMM"))
-    return host.t("status." + i.status)
+    if (i.status === "noted" && i.temp) return host.t("status.notedShort")
+    return host.t(i.status === "accepted" && !i.can_later ? "accepted" : "status." + i.status)
   }
   function eventText(s) { return host.t(s === "open" ? "opened" : "status." + s) }
   function statusColor(s) {
@@ -109,12 +182,13 @@ FloatingWindow {
     id: ctl
     property bool enabledNow: true
     readonly property bool hot: hover.hovered || activeFocus
+    property bool landing: false
     signal pressed()
     activeFocusOnTab: enabledNow
     radius: Math.min(4, Style.cornerRadius || 0)
     color: hot && enabledNow ? win.host.hoverFill : "transparent"
     opacity: enabledNow ? 1 : 0.5
-    onActiveFocusChanged: if (activeFocus) win.reveal(ctl)
+    onActiveFocusChanged: if (activeFocus) { win.reveal(ctl); win.remember(ctl) }
     HoverHandler { id: hover; cursorShape: ctl.enabledNow ? Qt.PointingHandCursor : Qt.ArrowCursor }
     TapHandler { enabled: ctl.enabledNow; onTapped: { ctl.forceActiveFocus(); ctl.pressed() } }
     // A held key is one press: its repeats never confirm what the first press armed.
@@ -172,17 +246,34 @@ FloatingWindow {
     property int number: 0
     property var f: null
     readonly property var i: win.issueOf(number) || ({ n: number, title: f ? f.title : "", status: f ? f.status : "open", t: 0, events: [] })
-    readonly property bool open: win.openIssue === number
+    readonly property bool open: win.openIssue === number || (!!f && win.host.findings.length <= 4)
     readonly property string level: f ? f.level : "info"
+    readonly property bool change: win.host.isChange(f)
+    property alias headItem: head
+    property alias acceptItem: acceptBtn
+    // The changed lines come straight from the files when the row is open; they are stored nowhere.
+    readonly property string diffKey: open && f && f.key.indexOf("persist:") === 0 && f.key.indexOf("persist:guard:") !== 0 ? number + "@" + f.rev : ""
+    property var diff: []
+    onDiffKeyChanged: loadDiff()
+    function loadDiff() { row.diff = []; differ.running = false; if (diffKey) { differ.lines = []; differ.running = true } }
+    Process {
+      id: differ
+      property var lines: []
+      environment: ({ MALLOC_CONF: null })
+      command: [win.host.tool, "diff", String(row.number)]
+      stdout: SplitParser { onRead: function(line) { differ.lines.push(String(line)) } }
+      onExited: function(code) { row.diff = code === 0 ? differ.lines.slice() : [win.host.t("noDiff")] }
+    }
     width: parent ? parent.width : 0
     height: head.height + (open ? more.implicitHeight + Style.space(14) : 0)
     radius: Math.min(6, Style.cornerRadius || 0)
     color: win.host.faint
-    onOpenChanged: if (open) Qt.callLater(function() { head.forceActiveFocus(); win.reveal(row) })
-    Component.onCompleted: if (open) Qt.callLater(function() { head.forceActiveFocus(); win.reveal(row) })
+    onOpenChanged: if (win.openIssue === number) Qt.callLater(function() { head.forceActiveFocus(); win.reveal(row) })
+    Component.onCompleted: if (win.openIssue === number) Qt.callLater(function() { head.forceActiveFocus(); win.reveal(row) })
 
     Control {
       id: head
+      landing: true
       width: parent.width
       height: Math.max(Style.space(36), headTitle.implicitHeight + Style.space(14))
       onPressed: win.openIssue = row.open ? 0 : row.number
@@ -203,7 +294,7 @@ FloatingWindow {
         anchors.right: headStatus.left
         anchors.rightMargin: Style.space(12)
         anchors.verticalCenter: parent.verticalCenter
-        text: win.host.plain(row.i.title) + (row.f && row.f.more ? " (" + win.host.num(row.f.more + 1) + "×)" : "")
+        text: win.host.plain(row.i.title) + (row.change && !row.open && row.f.key.indexOf("persist:guard:") !== 0 ? "   " + win.host.entryOf(row.f) : "") + (row.f && row.f.more ? " (" + win.host.num(row.f.more + 1) + "×)" : "")
         font.bold: row.open
         wrapMode: row.open ? Text.Wrap : Text.NoWrap
       }
@@ -212,7 +303,8 @@ FloatingWindow {
         anchors.right: parent.right
         anchors.rightMargin: Style.space(12)
         anchors.verticalCenter: parent.verticalCenter
-        text: row.i.status === "open" ? (row.i.temp ? win.host.t("temporary") : "") : win.statusText(row.i)
+        text: win.tab === "history" ? (row.i.status === "noted" ? "" : row.i.status === "open" || row.i.status === "noted" || row.i.by === "check" ? "" : win.who(row.i.by) + ": ") + win.statusText(row.i) + "   " + win.day(row.i.t)
+          : row.i.status === "open" ? (row.i.temp ? win.host.t("temporary") : "") : win.statusText(row.i)
         color: win.statusColor(row.i.status)
         font.pixelSize: Style.font.caption
       }
@@ -235,6 +327,37 @@ FloatingWindow {
       Label {
         width: parent.width
         visible: text !== ""
+        text: row.f ? win.host.whyLine(row.f) : ""
+        wrapMode: Text.Wrap
+        font.pixelSize: Style.font.bodySmall
+      }
+      Rectangle {
+        width: parent.width
+        visible: row.diff.length > 0
+        height: visible ? diffColumn.implicitHeight + Style.space(16) : 0
+        color: win.host.faint
+        Column {
+          id: diffColumn
+          x: Style.space(10); y: Style.space(8)
+          width: parent.width - 2 * x
+          Label { text: win.host.t("whatChanged"); color: win.host.dim; font.pixelSize: Style.font.caption; bottomPadding: Style.space(4) }
+          Repeater {
+            model: row.diff
+            delegate: Label {
+              required property string modelData
+              width: diffColumn.width
+              text: modelData  // printable already: the tool replaces control and bidi characters
+              wrapMode: Text.WrapAnywhere
+              elide: Text.ElideNone
+              color: modelData.charAt(0) === "+" ? Commons.Color.accent : modelData.charAt(0) === "-" ? Commons.Color.urgent : win.host.fg
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+        }
+      }
+      Label {
+        width: parent.width
+        visible: text !== ""
         text: row.f ? win.host.noteLine(row.f) : row.i.why ? win.who(row.i.by) + ": " + win.host.plain(row.i.why) : ""
         color: Commons.Color.accent
         wrapMode: Text.Wrap
@@ -252,15 +375,16 @@ FloatingWindow {
         width: parent.width
         spacing: Style.space(8)
         Btn {
+          id: acceptBtn
           visible: !!(row.f && row.f.can_accept)
-          label: "󰄬 " + win.host.t("accept")
-          armedLabel: win.host.t("confirm.accept-baseline")
+          label: win.host.t(row.change ? "mine" : "forGood")
+          armedLabel: row.change ? win.host.t("confirm.mine") : ""
           armKey: "accept|" + row.number
           onPressed: win.host.accept(row.f, armKey)
         }
         Btn {
           visible: !!(row.f && row.f.can_later)
-          label: "󰅖 " + win.host.t("later")
+          label: win.host.t("later")
           onPressed: win.host.later(row.f)
         }
         Btn {
@@ -270,11 +394,11 @@ FloatingWindow {
         }
         Btn {
           visible: win.host.hasAgent
-          label: "󰚩 " + win.host.t("askAgent")
+          label: win.host.t("askAgent")
           onPressed: win.host.askAgent([row.number])
         }
         Btn {
-          visible: !!row.f
+          visible: !!row.f && !row.change
           label: win.host.t("markFixed")
           onPressed: win.host.setIssues("fixed", [row.number], win.host.t("markedFixed"))
         }
@@ -324,12 +448,15 @@ FloatingWindow {
     anchors.fill: parent
     focus: true
     Keys.onPressed: function(event) {
-      var at = scope.Window.activeFocusItem
+      var at = scope.Window.activeFocusItem, r = win.rowOf(at)
       if (event.key === Qt.Key_Escape) win.visible = false
       else if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
         var next = at ? at.nextItemInFocusChain(event.key === Qt.Key_Down) : null
         if (next) next.forceActiveFocus(Qt.TabFocusReason)
-      } else if (event.key >= Qt.Key_1 && event.key <= Qt.Key_5) { win.tab = win.tabs[event.key - Qt.Key_1]; win.focusTab() }
+      } else if (event.key >= Qt.Key_1 && event.key <= Qt.Key_4) { win.openIssue = 0; win.tab = win.tabs[event.key - Qt.Key_1]; Qt.callLater(win.focusFirst) }
+      else if (event.key === Qt.Key_Slash) { win.tab = "history"; searchLater.restart() }
+      else if (event.isAutoRepeat && (event.key === Qt.Key_A || event.key === Qt.Key_G || event.key === Qt.Key_X)) {}
+      else if (r && (event.key === Qt.Key_A || event.key === Qt.Key_G || event.key === Qt.Key_X)) win.rowKey(event.key, r)
       else if (event.key === Qt.Key_PageDown) flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), flick.contentY + flick.height * 0.9)
       else if (event.key === Qt.Key_PageUp) flick.contentY = Math.max(0, flick.contentY - flick.height * 0.9)
       else return
@@ -347,7 +474,7 @@ FloatingWindow {
           id: tabButton
           required property string modelData
           readonly property bool on: win.tab === modelData
-          readonly property int count: modelData === "decide" ? win.host.findings.length : modelData === "ignored" ? win.ignored.length : 0
+          readonly property int count: modelData === "decide" ? win.host.groups.length : 0
           width: tabText.implicitWidth + Style.space(24)
           height: tabText.implicitHeight + Style.space(14)
           color: on ? Qt.rgba(win.host.fg.r, win.host.fg.g, win.host.fg.b, 0.14) : hot ? win.host.hoverFill : "transparent"
@@ -379,7 +506,7 @@ FloatingWindow {
 
         // ---- To decide
         Repeater {
-          model: win.tab === "decide" ? win.sections : []
+          model: win.tab === "decide" ? win.blocks : []
           delegate: Column {
             id: sect
             required property var modelData
@@ -389,17 +516,19 @@ FloatingWindow {
             spacing: Style.space(6)
             bottomPadding: Style.space(12)
             Head {
-              title: (win.host.sectionIcons[sect.modelData.name] || "󱦡") + "  " + win.host.sectionName(sect.modelData.name)
+              visible: sect.modelData.first || sect.numbers.length > 1
+              title: (win.host.sectionIcons[sect.modelData.name] || "󱦡") + "  "
+                + (sect.numbers.length > 1 ? win.host.t("foundTogether").arg(win.host.num(sect.numbers.length)) : win.host.sectionName(sect.modelData.name))
               Btn {
                 visible: win.host.hasAgent && sect.numbers.length > 1
-                label: "󰚩 " + win.host.t("askAll").arg(win.host.num(sect.numbers.length))
+                label: win.host.t("askAll").arg(win.host.num(sect.numbers.length))
                 onPressed: win.host.askAgent(sect.numbers)
               }
               Btn {
-                visible: sect.acceptable.length > 1
-                label: "󰄬 " + win.host.t("acceptN").arg(win.host.num(sect.acceptable.length))
-                armedLabel: win.host.t("confirm.accept-baseline")
-                armKey: "all|" + sect.modelData.name
+                visible: sect.numbers.length > 1 && sect.acceptable.length === sect.numbers.length
+                label: win.host.t("acceptN").arg(win.host.num(sect.acceptable.length))
+                armedLabel: win.host.t("confirm.mine")
+                armKey: "all|" + sect.numbers.join(",")
                 onPressed: win.host.acceptAll(sect.acceptable, armKey)
               }
             }
@@ -409,63 +538,60 @@ FloatingWindow {
             }
           }
         }
-        Empty { visible: win.tab === "decide" && win.sections.length === 0; text: win.host.t("nothingToDecide") }
+        Empty { visible: win.tab === "decide" && win.blocks.length === 0; text: win.host.t("nothingToDecide"); color: win.host.fg; font.pixelSize: Style.font.subtitle }
+        Empty { visible: win.tab === "decide"; text: win.host.t("everydayHint") }
 
-        // ---- Ignored
-        Head {
-          visible: win.tab === "ignored" && win.ignored.length > 0
-          title: win.host.t("ignoredHint")
-          Btn {
-            visible: win.host.hasAgent && win.ignored.length > 1
-            label: "󰚩 " + win.host.t("askAll").arg(win.host.num(win.ignored.length))
-            onPressed: win.host.askAgent(win.ignored.map(function(i) { return i.n }))
+        // ---- History
+        Row {
+          visible: win.tab === "history"
+          spacing: Style.space(8)
+          bottomPadding: Style.space(8)
+          Rectangle {
+            width: Style.space(330); height: chipAll.height
+            color: win.host.faint; border.width: search.activeFocus ? 2 : 1
+            border.color: search.activeFocus ? win.host.fg : win.host.dim
+            Label { x: Style.space(10); anchors.verticalCenter: parent.verticalCenter; visible: !search.text; text: win.host.t("search"); color: win.host.dim; font.pixelSize: Style.font.bodySmall }
+            TextInput { id: search; anchors.fill: parent; anchors.leftMargin: Style.space(10); verticalAlignment: TextInput.AlignVCenter; activeFocusOnTab: true; clip: true
+              color: win.host.fg; font.family: win.host.fontFamily; font.pixelSize: Style.font.bodySmall
+              onTextChanged: win.query = text
+              Keys.onReturnPressed: Qt.callLater(win.focusFirst)
+              Keys.onEscapePressed: { text = ""; Qt.callLater(win.focusFirst) } }
           }
+          Btn { id: chipAll; enabledNow: true; label: win.host.t("filter.all"); color: win.filter === "all" ? win.host.hoverFill : "transparent"; onPressed: win.filter = "all" }
+          Btn { enabledNow: true; label: win.host.t("filter.everyday"); color: win.filter === "everyday" ? win.host.hoverFill : "transparent"; onPressed: win.filter = "everyday" }
+          Btn { enabledNow: true; label: win.host.t("filter.decided"); color: win.filter === "decided" ? win.host.hoverFill : "transparent"; onPressed: win.filter = "decided" }
+          Btn { enabledNow: true; label: win.host.t("filter.ignored") + "  " + win.host.num(win.ignored.length); color: win.filter === "ignored" ? win.host.hoverFill : "transparent"; onPressed: win.filter = "ignored" }
         }
         Repeater {
-          model: win.tab === "ignored" ? win.ignored : []
-          delegate: IssueRow { required property var modelData; number: modelData.n; width: body.width }
-        }
-        Empty { visible: win.tab === "ignored" && win.ignored.length === 0; text: win.host.t("nothingIgnored") }
-
-        // ---- Log
-        Head {
-          visible: win.tab === "log"
-          title: win.host.t(win.everything ? "logAll" : "logDecisions")
-          Btn { enabledNow: true; label: win.host.t(win.everything ? "showDecisions" : "showAll"); onPressed: win.everything = !win.everything }
-        }
-        Repeater {
-          model: win.tab === "log" ? win.log : []
-          delegate: Rectangle {
-            id: entry
+          model: win.tab === "history" ? win.history : []
+          delegate: Column {
+            id: grp
             required property var modelData
+            readonly property var items: modelData.items
+            readonly property bool many: items.length > 2
+            readonly property bool unfolded: !many || win.openGroup === modelData.key
             width: body.width
-            height: Math.max(entryColumn.implicitHeight, entrySide.implicitHeight) + Style.space(14)
-            radius: Math.min(4, Style.cornerRadius || 0)
-            color: win.host.faint
-            Label { id: entryNumber; x: Style.space(12); y: Style.space(7); width: Style.space(58); text: "HK-" + entry.modelData.issue.n; color: win.host.dim; font.pixelSize: Style.font.bodySmall }
-            Column {
-              id: entryColumn
-              anchors.left: entryNumber.right
-              anchors.leftMargin: Style.space(8)
-              anchors.right: entrySide.left
-              anchors.rightMargin: Style.space(12)
-              y: Style.space(7)
-              spacing: Style.space(2)
-              Label { width: parent.width; text: win.host.plain(entry.modelData.issue.title); font.pixelSize: Style.font.bodySmall }
-              Label { width: parent.width; visible: text !== ""; text: win.host.plain(entry.modelData.e.why); color: win.host.dim; wrapMode: Text.Wrap; font.pixelSize: Style.font.caption }
+            spacing: Style.space(4)
+            Control {
+              id: grpHead
+              landing: true
+              visible: grp.many
+              width: parent.width; height: Style.space(36)
+              color: hot ? win.host.hoverFill : win.host.faint
+              onPressed: win.openGroup = grp.unfolded ? "" : grp.modelData.key
+              Label { x: Style.space(12); width: Style.space(58); anchors.verticalCenter: parent.verticalCenter; text: win.host.num(grp.items.length) + "×"; color: win.host.dim }
+              Label { x: Style.space(78); width: parent.width - x - grpSide.implicitWidth - Style.space(24); anchors.verticalCenter: parent.verticalCenter
+                text: grp.many ? (win.word(grp.items[0]) ? win.word(grp.items[0]) + ": " : "") + win.host.t("groupOf").arg(win.rest(grp.items[0])).arg(win.rest(grp.items[1])).arg(win.host.num(grp.items.length - 2)) : "" }
+              Label { id: grpSide; anchors.right: parent.right; anchors.rightMargin: Style.space(12); anchors.verticalCenter: parent.verticalCenter; font.pixelSize: Style.font.caption; color: win.statusColor(grp.items[0].status)
+                text: (grp.items[0].by === "check" ? "" : win.who(grp.items[0].by) + ": ") + win.statusText(grp.items[0]) + "   " + win.day(grp.items[0].t) }
             }
-            Column {
-              id: entrySide
-              anchors.right: parent.right
-              anchors.rightMargin: Style.space(12)
-              y: Style.space(7)
-              spacing: Style.space(2)
-              Label { anchors.right: parent.right; text: win.eventText(entry.modelData.e.status); color: win.statusColor(entry.modelData.e.status); font.pixelSize: Style.font.bodySmall }
-              Label { anchors.right: parent.right; text: win.who(entry.modelData.e.by) + "  ·  " + win.day(entry.modelData.e.t); color: win.host.dim; font.pixelSize: Style.font.caption }
+            Repeater {
+              model: grp.unfolded ? grp.items : []
+              delegate: IssueRow { required property var modelData; number: modelData.n; x: grp.many ? Style.space(20) : 0; width: grp.width - x }
             }
           }
         }
-        Empty { visible: win.tab === "log" && win.log.length === 0; text: win.host.t("logEmpty") }
+        Empty { visible: win.tab === "history" && win.history.length === 0; text: win.host.t("nothingFound") }
 
         // ---- Clean up: tick what to remove, one button, then "Freed X"
         Rectangle {

@@ -41,14 +41,25 @@ Panel {
   property var picks: ({})
 
   readonly property var findings: report && report.findings ? report.findings : []
-  readonly property var urgent: findings.filter(function(f) { return f.level !== "info" })
-  readonly property var notes: findings.filter(function(f) { return f.level === "info" })
+  // One card per event: startup changes that the same check found belong together.
+  readonly property var groups: {
+    var out = [], at = {}
+    findings.forEach(function(f) {
+      if (f.group && at[f.group]) { at[f.group].items.push(f); return }
+      var c = Object.assign({}, f, { items: [f] })
+      if (f.group) at[f.group] = c
+      out.push(c)
+    })
+    out.forEach(function(c) {
+      c.can_accept = c.items.every(function(f) { return f.can_accept })
+      if (c.items.length > 1) c.can_later = false
+    })
+    return out
+  }
   // The panel holds a few cards; the rest are one row that opens the window.
   readonly property int maxCards: 4
-  readonly property var cards: urgent.slice(0, maxCards)
-  // Notes the agent has looked at and found fine: one button accepts them together.
-  readonly property var answeredNotes: notes.filter(function(f) { return f.status === "answered" && f.can_accept })
-  readonly property var otherNotes: notes.filter(function(f) { return answeredNotes.indexOf(f) < 0 })
+  readonly property var cards: groups.slice(0, maxCards)
+  readonly property int maxLines: 8  // of a grouped card; a longer one is accepted in the window, where all are listed
   readonly property bool hasAgent: !!(report && report.agent)
   readonly property bool busy: runner.running
   readonly property var reclaim: report && report.reclaim ? report.reclaim : []
@@ -57,7 +68,7 @@ Panel {
   readonly property bool chosenSudo: chosen.some(function(x) { return !!x.sudo })
   readonly property var lastClean: report && report.last_clean ? report.last_clean : null
   readonly property bool cleanFailed: !!(root.lastClean && root.lastClean.left > 0)
-  readonly property int warnCount: urgent.length
+  readonly property int warnCount: groups.length
   readonly property string level: report ? String(report.level) : "none"
 
   // The face on the icon, in the bar and in the panel: "ok" smiles, "warn" looks at you,
@@ -70,7 +81,7 @@ Panel {
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   // Faded foreground rather than darker, so it reads on light themes too.
-  readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.62)
+  readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.75)
   readonly property color faint: Qt.rgba(fg.r, fg.g, fg.b, 0.06)
   readonly property color hoverFill: Qt.rgba(fg.r, fg.g, fg.b, 0.11)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
@@ -91,13 +102,12 @@ Panel {
     var s = []
     cards.forEach(function(f) {
       s.push("open|" + f.issue)
-      if (f.can_accept) s.push("accept|" + f.issue)
+      if (root.fixOf(f)) s.push("fix|" + f.issue)
       if (hasAgent) s.push("ask|" + f.issue)
       if (f.can_later) s.push("later|" + f.issue)
+      if (root.canMine(f)) s.push("accept|" + f.issue)
     })
-    if (urgent.length > cards.length) s.push("row|more")
-    if (answeredNotes.length) s.push("btn|answered")
-    if (otherNotes.length) s.push("row|notes")
+    if (groups.length > cards.length) s.push("row|more")
     if (reclaim.length) s.push("row|clean")
     if (undoIssue) s.push("undo")
     s.push("btn|details", "btn|check")
@@ -148,11 +158,6 @@ Panel {
     if (l === "alert") return Commons.Color.urgent
     if (l === "warn") return Commons.Color.warning
     return root.dim
-  }
-  // A ring is tinted only when a finding is behind it, so it always agrees with the cards.
-  function ringTint(resource) {
-    var l = report && report.rings ? report.rings[resource] : null
-    return l ? root.levelColor(l) : Commons.Color.accent
   }
   function sectionName(s) { return strings.t("section." + s) }
   function needsConfirm(kind) {
@@ -249,13 +254,63 @@ Panel {
     for (var i = 0; i < findings.length; i++) if (findings[i].issue === Number(n)) return findings[i]
     return null
   }
+  function findCard(n) {
+    for (var i = 0; i < cards.length; i++) if (cards[i].issue === Number(n)) return cards[i]
+    return null
+  }
+  function numbersOf(c) { return (c.items || [c]).map(function(f) { return f.issue }) }
+  // Only what the card lists in full can be accepted here.
+  function canMine(c) { return !!c && !!c.can_accept && root.isChange(c) && c.items.length <= maxLines }
+  function cardTitleOf(c) {
+    return c.items.length > 1 ? strings.t("startupChanges").arg(root.num(c.items.length))
+      : root.plain(c.title) + (c.more ? " (" + root.num(c.more + 1) + "×)" : "")
+  }
+  function cardText(c) {
+    if (c.items.length < 2) return root.plain(c.detail)
+    var l = c.items.slice(0, maxLines).map(function(f) { return root.plain(f.title).split(": ")[0] + ": " + root.entryOf(f) })
+    if (c.items.length > maxLines) l.push(strings.t("moreInWindow").arg(root.num(c.items.length - maxLines)))
+    return l.join("\n")
+  }
+  function entryOf(f) {
+    var a = (f.actions || []).filter(function(x) { return x.kind === "accept-baseline" })[0]
+    return a ? root.plain(String(a.entry).split(":").slice(1).join(":")) : ""
+  }
+  // The one button that ends the problem: the first action that changes something, else its log.
+  function fixOf(f) {
+    if (/^persist:(guard:|file:~\/\.ssh\/|file:\/etc\/sudoers)/.test(f.key)) return null  // nothing of these is shown
+    if (f.key.indexOf("persist:") === 0) return { kind: "look", label: strings.t(f.items && f.items.length > maxLines ? "lookAll" : "seeChange"), index: -1 }
+    if (f.key.indexOf("disk:root") === 0) return reclaim.length ? { kind: "cleanup", label: strings.t("cleanTitle"), index: -1 } : null
+    var a = f.actions || [], log = null
+    // Stopping only the process of a service that restarts it would not last.
+    for (var u = 0; u < a.length; u++) if (a[u].kind === "stop-unit") return { kind: "stop-unit", label: a[u].label, index: u }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].kind === "accept-baseline" || a[i].kind === "accept-known") continue
+      if (a[i].kind === "log") { if (!log) log = { kind: "log", label: a[i].label, index: i }; continue }
+      return { kind: a[i].kind, label: a[i].label, index: i }
+    }
+    return log
+  }
+  function pressFix(f, key) {
+    var x = root.fixOf(f)
+    if (!x) return
+    if (x.kind === "look") { root.openWindow("decide", f.items.length > 1 ? 0 : f.issue); return }
+    if (x.kind === "cleanup") { root.openWindow("clean"); return }
+    root.press(key, f.id, x.index, f.actions[x.index])
+  }
+  // Why it matters, one sentence by kind of finding.
+  function whyLine(f) {
+    var k = "why." + (f.key.indexOf("persist:guard:") === 0 ? "guard" : f.key.indexOf("persist:file:~/.ssh/") === 0 ? "keys"
+      : f.key.indexOf("persist:file:/etc/sudoers") === 0 ? "sudo" : f.key.indexOf("persist:shadow:") === 0 ? "shadow" : f.key.split(":")[0])
+    var v = strings.t(k)
+    return v === k ? "" : v
+  }
   function isChange(f) {
     return !!f && (f.actions || []).some(function(a) { return a.kind === "accept-baseline" || a.kind === "accept-known" })
   }
   // A startup change or an unknown program takes two presses and has no Undo; the rest has Undo.
   function accept(f, key) {
     if (!f || !f.can_accept || runner.running) return
-    var refs = root.refsOf([f])
+    var refs = root.refsOf(f.items || [f])
     if (root.isChange(f) && !root.confirmed(key, refs)) return
     root.armedKey = ""
     root.armedRefs = ""
@@ -291,7 +346,7 @@ Panel {
                    "--title=Housekeeping", "-e", root.tool, "agent"].concat(numbers.map(function(n) { return "HK-" + Number(n) })))
     root.close()
   }
-  // The window, on one of its tabs (decide, ignored, log, clean, system), at one issue if given.
+  // The window, on one of its tabs (decide, history, clean, system), at one issue if given.
   function openWindow(tab, issue) {
     root.close()
     if (details.item) details.item.show(tab, issue || 0)
@@ -355,23 +410,24 @@ Panel {
   }
   function activateCursor() {
     var key = root.cursorKey, kind = root.cursorKind(key), rest = root.cursorRest(key)
-    if (kind === "open") root.openWindow("decide", Number(rest))
-    else if (kind === "accept") root.accept(root.findIssue(rest), key)
-    else if (kind === "ask") root.askAgent([rest])
-    else if (kind === "later") root.later(root.findIssue(rest))
+    if (kind === "open") root.openCard(root.findCard(rest))
+    else if (kind === "accept") root.accept(root.findCard(rest), key)
+    else if (kind === "fix") root.pressFix(root.findCard(rest), key)
+    else if (kind === "ask") root.askAgent(root.numbersOf(root.findCard(rest)))
+    else if (kind === "later") root.later(root.findCard(rest))
     else if (kind === "undo") root.undo()
-    else if (rest === "more" || rest === "notes" || rest === "details") root.openWindow("decide")
+    else if (rest === "more" || rest === "details") root.openWindow("decide")
     else if (rest === "clean") root.openWindow("clean")
-    else if (rest === "answered") root.acceptAll(root.answeredNotes, key)
     else if (rest === "check") root.checkNow()
     else if (rest === "setup") root.runSetup()
   }
+  function openCard(c) { if (c) root.openWindow("decide", c.items.length > 1 ? 0 : c.issue) }
   // a, g and x act on the card the cursor is on, whichever of its buttons that is.
   function cardKey(what) {
-    var f = root.findIssue(root.cursorRest(root.cursorKey))
+    var f = root.findCard(root.cursorRest(root.cursorKey))
     if (!f) return
-    if (what === "accept" && f.can_accept) { root.cursorKey = "accept|" + f.issue; root.accept(f, root.cursorKey) }
-    else if (what === "ask" && root.hasAgent) root.askAgent([f.issue])
+    if (what === "accept" && root.canMine(f)) { root.cursorKey = "accept|" + f.issue; root.accept(f, root.cursorKey) }
+    else if (what === "ask" && root.hasAgent) root.askAgent(root.numbersOf(f))
     else if (what === "later") root.later(f)
   }
   // Scrolls only once the layout has settled: right after an action a new row can still sit
@@ -418,9 +474,9 @@ Panel {
   } else if (needsSetup) cursorKey = "btn|setup"  // so Enter sets up, as the hint says
 
   readonly property real cpuValue: report && report.cpu_pct !== undefined && report.cpu_pct !== null ? report.cpu_pct : -1
-  readonly property real ramValue: report && report.memory && report.memory.total
+  readonly property real ramValue: report && report.memory && report.memory.total && report.memory.available != null
     ? 100 * (report.memory.total - report.memory.available) / report.memory.total : -1
-  readonly property real diskValue: report && report.disk && report.disk.pct !== undefined ? report.disk.pct : -1
+  readonly property real diskValue: report && report.disk && report.disk.pct != null ? report.disk.pct : -1
 
   FileView {
     id: reportFile
@@ -530,8 +586,8 @@ Panel {
       : root.needsSetup ? strings.t("notSetUp")
       : root.level === "none" ? strings.t("noReport")
       : root.warnCount === 0 ? strings.t("tooltipOk")
-      : root.warnCount === 1 ? root.plain(root.urgent[0].title)
-      : strings.t("tooltipMore").arg(root.plain(root.urgent[0].title)).arg(root.num(root.warnCount - 1))
+      : root.warnCount === 1 ? root.cardTitleOf(root.groups[0])
+      : strings.t("tooltipMore").arg(root.cardTitleOf(root.groups[0])).arg(root.num(root.warnCount - 1))
     onPressed: function() { root.toggle() }
 
     Grid {
@@ -598,39 +654,16 @@ Panel {
     CursorRing { visible: sb.hasCursor }
   }
 
-  // The small × that ignores a card for now (Undo appears for a few seconds).
-  component Dismiss: Rectangle {
-    id: dismiss
-    property var f: null
-    readonly property string key: f ? "later|" + f.issue : ""
-    readonly property bool hasCursor: key !== "" && root.cursorKey === key
-    width: Style.space(22)
-    height: width
-    radius: Math.min(4, Style.cornerRadius || 0)
-    color: dismissHover.hovered || hasCursor ? root.hoverFill : "transparent"
-    onHasCursorChanged: if (hasCursor) root.reveal(dismiss)
-    CursorRing { visible: dismiss.hasCursor }
-    Text {
-      anchors.centerIn: parent
-      textFormat: Text.PlainText
-      text: "󰅖"
-      color: dismissHover.hovered || dismiss.hasCursor ? Commons.Color.urgent : root.dim
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-    }
-    HoverHandler { id: dismissHover; cursorShape: Qt.PointingHandCursor }
-    TapHandler { enabled: !runner.running; onTapped: root.later(dismiss.f) }
-    PanelToolTip { visible: dismissHover.hovered; text: strings.t("laterHint") }
-  }
-
   // A ring that fills to a percentage, the number in the middle, a short fact below.
   component Ring: Item {
     id: ring
     property real value: -1
     property string label: ""
     property string fact: ""
-    property color tint: Commons.Color.accent
-    width: Style.space(96)
+    required property string resource
+    readonly property string severity: root.report && root.report.rings && root.report.rings[resource] || ""
+    readonly property color tint: severity ? root.levelColor(severity) : Commons.Color.accent
+    width: Math.floor(parent.width / 3)
     height: dial.height + caption.implicitHeight + factLabel.implicitHeight + Style.space(6)
     onValueChanged: dial.requestPaint()
     onTintChanged: dial.requestPaint()
@@ -638,31 +671,35 @@ Panel {
 
     Canvas {
       id: dial
-      width: Style.space(60)
+      width: Math.min(ring.width, Style.space(48))
       height: width
       anchors.horizontalCenter: parent.horizontalCenter
       onPaint: {
         var ctx = getContext("2d")
         ctx.reset()
-        var c = width / 2, r = c - Style.space(4)
-        ctx.lineWidth = Style.space(5)
+        var c = width / 2, r = c - Style.space(3)
+        ctx.lineWidth = Style.space(4)
         ctx.lineCap = "round"
         ctx.globalAlpha = 0.14
         ctx.strokeStyle = String(root.fg)
         ctx.beginPath()
         ctx.arc(c, c, r, 0, 2 * Math.PI)
         ctx.stroke()
-        if (ring.value >= 0) {
+        if (ring.value > 0) {
           ctx.globalAlpha = 1
           ctx.strokeStyle = String(ring.tint)
           ctx.beginPath()
-          ctx.arc(c, c, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.min(100, Math.max(1, ring.value)) / 100)
+          ctx.arc(c, c, r, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.min(100, ring.value) / 100)
           ctx.stroke()
         }
       }
       Label {
         anchors.centerIn: parent
         text: ring.value < 0 ? "–" : root.num(Math.round(ring.value)) + "%"
+        width: parent.width - Style.space(12)
+        horizontalAlignment: Text.AlignHCenter
+        fontSizeMode: Text.HorizontalFit
+        minimumPixelSize: Style.space(8)
         font.bold: true
         font.pixelSize: Style.font.bodySmall
       }
@@ -673,6 +710,7 @@ Panel {
       anchors.topMargin: Style.space(4)
       anchors.horizontalCenter: parent.horizontalCenter
       text: ring.label
+      font.bold: true
       font.pixelSize: Style.font.caption
     }
     Label {
@@ -784,7 +822,7 @@ Panel {
         anchors.fill: parent
         spacing: Style.space(14)
 
-        // ---- status + three rings
+        // ---- status + resource rings
         Column {
           id: header
           width: parent.width
@@ -835,27 +873,26 @@ Panel {
           }
 
           Row {
-            anchors.horizontalCenter: parent.horizontalCenter
-            spacing: Style.space(14)
+            width: parent.width
             visible: !!root.report
             Ring {
               value: root.cpuValue
               label: strings.t("cpu")
-              tint: root.ringTint("cpu")
-              fact: root.report && root.report.pressure ? strings.t("waitingPct").arg(root.num(root.report.pressure.cpu || 0)) : ""
+              resource: "cpu"
+              fact: root.report && root.report.pressure && root.report.pressure.cpu != null ? strings.t("waitingPct").arg(root.num(root.report.pressure.cpu)) : ""
             }
             Ring {
               value: root.ramValue
               label: strings.t("ram")
-              tint: root.ringTint("ram")
-              fact: root.report && root.report.memory && root.report.memory.swap_used
+              resource: "ram"
+              fact: root.report && root.report.memory && root.report.memory.swap_used != null
                 ? strings.t("swapUsed").arg(root.human(root.report.memory.swap_used)) : ""
             }
             Ring {
               value: root.diskValue
               label: strings.t("disk")
-              tint: root.ringTint("disk")
-              fact: root.report && root.report.disk ? strings.t("left").arg(root.human(root.report.disk.free)) : ""
+              resource: "disk"
+              fact: root.report && root.report.disk && root.report.disk.free != null ? strings.t("left").arg(root.human(root.report.disk.free)) : ""
             }
           }
         }
@@ -915,9 +952,8 @@ Panel {
                   spacing: Style.space(4)
                   Item {
                     width: parent.width
-                    // Long titles wrap to two lines; icon and × stay beside the first one.
-                    readonly property real lineTop: Math.max(0, (cardDismiss.height - cardIcon.implicitHeight) / 2)
-                    height: Math.max(cardTitle.implicitHeight + lineTop, cardDismiss.height)
+                    readonly property real lineTop: Style.space(2)
+                    height: cardTitle.implicitHeight + lineTop
                     Label {
                       id: cardIcon
                       anchors.left: parent.left
@@ -934,7 +970,7 @@ Panel {
                       anchors.rightMargin: Style.space(8)
                       anchors.top: parent.top
                       anchors.topMargin: parent.lineTop
-                      text: root.plain(card.modelData.title) + (card.modelData.more ? " (" + root.num(card.modelData.more + 1) + "×)" : "")
+                      text: root.cardTitleOf(card.modelData)
                       font.bold: true
                       font.underline: titleHover.hovered
                       wrapMode: Text.Wrap
@@ -942,7 +978,7 @@ Panel {
                       readonly property bool hasCursor: root.cursorKey === "open|" + card.modelData.issue
                       onHasCursorChanged: if (hasCursor) root.reveal(cardTitle)
                       HoverHandler { id: titleHover; cursorShape: Qt.PointingHandCursor }
-                      TapHandler { onTapped: root.openWindow("decide", card.modelData.issue) }
+                      TapHandler { onTapped: root.openCard(card.modelData) }
                       Rectangle {
                         anchors.fill: parent
                         anchors.margins: -Style.space(3)
@@ -955,29 +991,30 @@ Panel {
                     }
                     Label {
                       id: cardNumber
-                      anchors.right: cardDismiss.visible ? cardDismiss.left : parent.right
+                      anchors.right: parent.right
                       anchors.rightMargin: Style.space(6)
                       anchors.baseline: cardTitle.baseline
-                      text: "HK-" + card.modelData.issue
+                      text: "HK-" + card.modelData.issue + (card.modelData.items.length > 1 ? " +" + root.num(card.modelData.items.length - 1) : "")
                       color: root.dim
                       font.pixelSize: Style.font.caption
-                    }
-                    Dismiss {
-                      id: cardDismiss
-                      anchors.right: parent.right
-                      anchors.top: parent.top
-                      visible: !!card.modelData.can_later
-                      f: card.modelData
                     }
                   }
                   Label {
                     width: parent.width
                     visible: text !== ""
-                    text: root.plain(card.modelData.detail)
-                    color: root.dim
+                    text: root.whyLine(card.modelData)
                     font.pixelSize: Style.font.caption
                     wrapMode: Text.Wrap
                     maximumLineCount: 2
+                  }
+                  Label {
+                    width: parent.width
+                    visible: text !== ""
+                    text: root.cardText(card.modelData)
+                    color: root.dim
+                    font.pixelSize: Style.font.caption
+                    wrapMode: card.modelData.items.length > 1 ? Text.WrapAnywhere : Text.Wrap
+                    maximumLineCount: card.modelData.items.length > 1 ? 40 : 3
                   }
                   Label {
                     width: parent.width
@@ -988,26 +1025,44 @@ Panel {
                     wrapMode: Text.Wrap
                     maximumLineCount: 3
                   }
-                  Row {
+                  Flow {
+                    width: parent.width
                     topPadding: Style.space(4)
                     spacing: Style.space(6)
-                    visible: !!card.modelData.can_accept || root.hasAgent
+                    SmallButton {
+                      readonly property string key: "fix|" + card.modelData.issue
+                      readonly property var fix: root.fixOf(card.modelData)
+                      visible: !!fix
+                      normalText: fix ? root.plain(fix.label) : ""
+                      armedText: fix && root.needsConfirm(fix.kind) ? root.confirmLabel(fix.kind) : normalText
+                      armed: root.armedKey === key
+                      hasCursor: root.cursorKey === key
+                      enabled: !runner.running
+                      onClicked: { root.cursorKey = key; root.pressFix(card.modelData, key) }
+                    }
+                    SmallButton {
+                      visible: root.hasAgent
+                      normalText: strings.t(card.modelData.status === "open" ? "askAgent" : "askAgain")
+                      hasCursor: root.cursorKey === "ask|" + card.modelData.issue
+                      enabled: !runner.running
+                      onClicked: { root.cursorKey = "ask|" + card.modelData.issue; root.askAgent(root.numbersOf(card.modelData)) }
+                    }
+                    SmallButton {
+                      visible: !!card.modelData.can_later
+                      normalText: strings.t("later")
+                      hasCursor: root.cursorKey === "later|" + card.modelData.issue
+                      enabled: !runner.running
+                      onClicked: { root.cursorKey = "later|" + card.modelData.issue; root.later(card.modelData) }
+                    }
                     SmallButton {
                       readonly property string key: "accept|" + card.modelData.issue
-                      visible: !!card.modelData.can_accept
-                      normalText: "󰄬 " + strings.t("accept")
-                      armedText: strings.t("confirm.accept-baseline")
+                      visible: root.canMine(card.modelData)
+                      normalText: strings.t("mine")
+                      armedText: strings.t("confirm.mine")
                       armed: root.armedKey === key
                       hasCursor: root.cursorKey === key
                       enabled: !runner.running
                       onClicked: { root.cursorKey = key; root.accept(card.modelData, key) }
-                    }
-                    SmallButton {
-                      visible: root.hasAgent
-                      normalText: "󰚩 " + strings.t(card.modelData.status === "open" ? "askAgent" : "askAgain")
-                      hasCursor: root.cursorKey === "ask|" + card.modelData.issue
-                      enabled: !runner.running
-                      onClicked: { root.cursorKey = "ask|" + card.modelData.issue; root.askAgent([card.modelData.issue]) }
                     }
                   }
                 }
@@ -1015,47 +1070,12 @@ Panel {
             }
 
             LinkRow {
-              visible: root.urgent.length > root.cards.length
+              visible: root.groups.length > root.cards.length
               key: "row|more"
               icon: "󰇘"
-              title: strings.tn("moreIssues", root.urgent.length - root.cards.length).arg(root.num(root.urgent.length - root.cards.length))
+              title: strings.tn("moreIssues", root.groups.length - root.cards.length).arg(root.num(root.groups.length - root.cards.length))
             }
 
-            Rectangle {
-              width: column.width
-              visible: root.answeredNotes.length > 0
-              height: visible ? answered.implicitHeight + Style.space(20) : 0
-              radius: Math.min(6, Style.cornerRadius || 0)
-              color: root.faint
-              Column {
-                id: answered
-                x: Style.space(14)
-                y: Style.space(10)
-                width: parent.width - 2 * x
-                spacing: Style.space(8)
-                Label {
-                  width: parent.width
-                  wrapMode: Text.Wrap
-                  text: "󰚩 " + strings.tn("answeredNotes", root.answeredNotes.length).arg(root.num(root.answeredNotes.length))
-                  font.pixelSize: Style.font.bodySmall
-                }
-                SmallButton {
-                  normalText: "󰄬 " + strings.t("acceptN").arg(root.num(root.answeredNotes.length))
-                  armedText: strings.t("confirm.accept-baseline")
-                  armed: root.armedKey === "btn|answered"
-                  hasCursor: root.cursorKey === "btn|answered"
-                  enabled: !runner.running
-                  onClicked: { root.cursorKey = "btn|answered"; root.acceptAll(root.answeredNotes, "btn|answered") }
-                }
-              }
-            }
-
-            LinkRow {
-              visible: root.otherNotes.length > 0
-              key: "row|notes"
-              icon: "󰋼"
-              title: strings.tn("notes", root.otherNotes.length).arg(root.num(root.otherNotes.length))
-            }
             LinkRow {
               visible: root.reclaim.length > 0
               key: "row|clean"
@@ -1165,7 +1185,7 @@ Panel {
           Label {
             width: parent.width
             horizontalAlignment: Text.AlignHCenter
-            text: root.needsSetup ? strings.t("keysSetup") : root.undoIssue ? strings.t("keysUndo") : strings.t("keys")
+            text: root.needsSetup ? strings.t("keysSetup") : root.undoIssue ? strings.t("keysUndo") : root.cards.length ? strings.t("keys") : strings.t("keysQuiet")
             color: root.dim
             font.pixelSize: Style.font.caption
           }

@@ -1,6 +1,6 @@
 # Housekeeping
 
-<img src="preview.png" width="436" alt="Housekeeping: the panel with CPU, RAM and disk rings and numbered cards, each with Accept and Ask agent buttons">
+<img src="preview.png" width="400" alt="Housekeeping with CPU, RAM and disk rings above numbered issue cards">
 
 A vacuum cleaner with a face in the Omarchy bar that watches for what silently slows your machine down,
 and cleans up on one click.
@@ -8,45 +8,57 @@ and cleans up on one click.
 It was made for a desktop where coding agents and many small scripts run on their own.
 Nothing should eat CPU, RAM, disk or the log unnoticed.
 
-- **Runaways.** Programs that use a lot of CPU or RAM for a while, or keep leaking memory.
+**It asks you only about concerning things:**
+
+- **New or changed startup items.** Autostart entries, systemd units, pacman hooks, shell startup
+  files, `environment.d`, Hyprland's `autostart.lua` and `hyprland.lua`, shell plugins (their code, one
+  line per plugin), the commands Claude Code runs on its own (hooks, status line, plugins), SSH keys,
+  sudo rules and scripts in `~/.local/bin` that hide a system command. Folders
+  linked into those places (by a dotfiles manager) are watched too. It shows the changed lines.
+- **Protection that goes away.** The firewall (ufw) switched off, the virus scanner (ClamAV)
+  removed or its service disabled, or a startup item removed that protected you: firewall, virus scan, sudo rules, pacman
+  hooks, snapshots, masks. Add your own names with `protect`.
+- **Disk.** Read, write or checksum errors that btrfs counted, a disk that is almost full.
+- **Problems that last.** A program busy for an hour, a memory leak, a service that failed or keeps
+  restarting, a log flood that is still there an hour later, folders that grow fast.
 - **Leftovers.** Dev servers, headless browsers, watchers and loops still running hours
   after the agent or terminal that started them is gone.
-- **Restart loops and failed services**, and zombie processes that don't go away.
-- **Slow drag.** Services that add up to hours of CPU a day.
-- **Growth.** Folders in `~/.cache`, `~/.config`, `~/.local/state` and `/tmp` that grow
-  fast, and programs that write thousands of log lines an hour.
 - **Network.** New ports that the network can reach.
-- **Startup changes.** New autostart entries, systemd units, pacman hooks, shell startup
-  files, SSH keys and scripts in `~/.local/bin` that hide a system command. Folders
-  linked into those places (by a dotfiles manager) are watched too.
-- **Wrong place.** New files or folders straight in your home folder.
-- **Disk.** Disk space, btrfs running out of room for new blocks, big new files.
-- **Biggest folders.** Which folders in your home hold the most space, measured once a day.
-  It only shows and opens them.
 - **Security fixes** waiting to be installed (with `arch-audit`, optional).
-- **Unused programs** after 30 days of watching what runs. It looks every 10 minutes, so a
-  command that only runs for a second can be missed: treat the list as suggestions.
+
+**Everyday changes are only written down in History:** apps you removed, short busy moments, new
+files in your home folder, big new files.
+
+The window also shows the biggest folders in your home (measured once a day) and, after 30 days of
+watching what runs, programs that were not seen running. It looks every 10 minutes, so a
+command that only runs for a second can be missed: treat that list as suggestions.
 
 The vacuum is plain when all is well, yellow or red when something needs you, with a
-count, and its face changes too. Click it for the panel.
+count, and its face changes too. Click it for the panel. Three compact rings show CPU, RAM and disk usage.
+Below them you can see CPU wait time, swap usage and free disk space. A ring changes color
+when a related issue needs attention.
 
 ## Deciding
 
 Every problem gets a number, such as HK-12, and keeps it: when it comes back it is the same
 number again. The panel only asks what to do with it.
 
-- **Accept**: this is fine, ignore it for good. For a startup change: remember it as mine.
+One event is one card: startup changes that the same check found are listed together, except SSH
+keys, sudo rules and hidden system commands, which always get their own. Each card says why it matters.
+
+- **The first button** deals with it: stop the program, open the log, update, or see what changed.
 - **Ask agent**: your coding agent looks into it and reports the result back under that number.
-- **×**: not now. It stays away until it gets worse, or for 7 days (`later_days`).
+- **Not now**: it stays away until it gets worse, or for 7 days (`later_days`).
+- **It's mine** (startup changes and unknown programs): remember this exact version.
 
 Things that end by themselves, such as high CPU, close on their own once a check no longer
 sees them. Something marked as fixed is checked too: if it is still there, it opens again.
 
-**Details** opens a window with the rest: everything about each issue and its other buttons
-(stop a program, open a log), what is ignored, a log of every decision (who, when and why),
-Clean up, and what is busy or big on this system.
+**Details** opens a window with the rest: everything about each issue, **Ignore for good**, the
+changed lines of a startup file, a searchable History (what changed, what was decided by whom and
+why, what is ignored), Clean up, and what is busy or big on this system.
 
-<img src="screenshots/window.png" width="820" alt="The Housekeeping window on the Log tab: numbered issues with what was decided, by whom, when and why">
+<img src="screenshots/window.png" width="820" alt="Housekeeping details showing the changed startup line and available actions">
 
 ## Themes
 
@@ -115,6 +127,12 @@ that asks for your password. Afterwards the tab shows how much was freed. Folder
 - **It reports and never fixes on its own.** Stopping, deleting and accepting a startup change
   take two presses; ignoring takes one and has Undo. Holding a key down counts as one press, and Enter on a button the mouse
   scrolled out of view only brings it back into view first.
+- **A removed startup item is only written down**, unless it protected you (see above). So a program
+  running as you could remove an ordinary startup item and you would only see it in History. It can't
+  add or change one quietly this way. No check that runs as you can stop a program that also runs as you.
+- To show changed lines it keeps a private copy (readable only by you) of the startup files you
+  accepted, in `~/.local/state/omarchy-housekeeping/copies`. SSH keys, sudo rules and your personal crontab are never copied or shown. Of
+  Claude's settings only the commands are copied, of a plugin only file names and fingerprints.
 - **Stop** checks the process again before acting (start time and owner, through a
   pidfd), and never offers to stop the desktop, sound or the bar.
 - Cards about a service have **Open log**, which shows its last 300 log lines in a terminal
@@ -123,7 +141,7 @@ that asks for your password. Afterwards the tab shows how much was freed. Folder
 - What you ignored for good stays ignored: an agent's answer is only written in the log.
 - Startup changes and unknown programs can't be ignored, only accepted by you, since hiding is
   how a malicious program would silence the check. An agent can say it looks fine, but the
-  Accept button stays yours.
+  **It's mine** button stays yours.
 - **Ask agent** opens a terminal that shows the whole prompt built from the chosen issues (paths,
   unit names, counts). Nothing is sent until you have read it and
   press **y**, which starts your default coding agent (`omarchy agent`) with it; **c** copies
@@ -148,6 +166,7 @@ its default. A few useful ones:
 {
   "known_ports": [8080, 5173],
   "ports_file": "",
+  "protect": [],
   "quiet_apps": ["steam", "steamwebhelper", "gamescope", "obs", "HandBrake", "ghb"],
   "disk_warn_pct": 90,
   "cache_dir_offer_mb": 100,
@@ -159,7 +178,9 @@ its default. A few useful ones:
 - `known_ports`: ports you expect to be open.
 - `ports_file`: a Markdown file whose table lists your known ports in its first column.
 - `quiet_apps`: programs allowed to use a lot of CPU (games, video tools).
-- `later_days`: how long × keeps something away.
+- `later_days`: how long **Not now** keeps something away.
+- `protect`: parts of startup item names; removing one of these asks you.
+- `cpu_minutes`: how long a program must be busy before it gets a card (60).
 
 The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-housekeeping`.
 
@@ -167,7 +188,7 @@ The full list of keys and defaults is `DEFAULTS` at the top of `bin/omarchy-hous
 
 | What | Where |
 |---|---|
-| Findings, issues and their log, samples, folder sizes and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
+| Findings, issues and their history, copies of accepted startup files, samples, folder sizes and what has been seen | `~/.local/state/omarchy-housekeeping/` (owner-only) |
 | Settings | `~/.config/omarchy-housekeeping/config.json` |
 | System part results | `/var/lib/omarchy-housekeeping/` (root and `wheel` only) |
 

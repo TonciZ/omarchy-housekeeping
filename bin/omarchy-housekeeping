@@ -18,6 +18,7 @@
   omarchy-housekeeping reply TOKEN N[,N] STATUS "why"   how that agent reports back; only for the
                                     issues it was asked about    housekeeping issues TOKEN lists them
   omarchy-housekeeping ignore KEY   stop showing one finding        housekeeping unignore KEY
+  omarchy-housekeeping diff HK-12   what changed in a startup file since you accepted it
   omarchy-housekeeping text | json  print the last report
 
 Findings go to $XDG_STATE_HOME/omarchy-housekeeping/report.json. Nothing is deleted or killed
@@ -25,6 +26,7 @@ except through `act` and `clean`, which only the user starts, from the widget.
 """
 
 import datetime
+import difflib
 import fcntl
 import hashlib
 import json
@@ -36,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -57,6 +60,7 @@ DEFAULTS = {
     "cpu_warn_pct": 50,
     "cpu_alert_pct": 150,
     "hot_samples": 2,
+    "cpu_minutes": 60,
     "unit_anon_warn_gb": 4,
     "leak_growth_gb": 1.0,
     "leak_window_h": 6,
@@ -89,6 +93,8 @@ DEFAULTS = {
     "known_ports": [],
     # A copy of the root script to compare the installed one with ("" = no check).
     "root_copy": "",
+    # Removing a startup entry whose name holds one of these asks you, like the firewall does.
+    "protect": [],
     "quiet_apps": ["steam", "steamwebhelper", "gamescope", "obs", "HandBrake", "ghb"],
     "ignore": [],
 }
@@ -248,7 +254,8 @@ def short(path):
 
 
 def finding(key, level, section, title, detail="", actions=None, ref=None, resource=None):
-    """key: what Ignore remembers. id: this exact finding (key + ref), what act looks up."""
+    """key: what Ignore remembers. id: this exact finding (key + ref), what act looks up.
+    level: warn and alert need the user; info is an everyday change, only written in the history."""
     return {"key": key, "id": f"{key}@{ref}" if ref else key, "level": level, "section": section,
             "title": title, "detail": detail, "actions": actions or [], "resource": resource,
             "ignorable": not key.startswith(NO_IGNORE)}
@@ -264,6 +271,17 @@ def unit_log(name, path):
     if not name.endswith(".service"):
         return []
     return [log_action(name, "user" if "/user.slice/" in path else "system")]
+
+
+def run_known(cmd, timeout=30):
+    """Like run, but None when the command failed: "I couldn't look" must not read as "nothing there"."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode and cmd[0] == "crontab" and "no crontab" in r.stderr:
+        return ""
+    return r.stdout if r.returncode == 0 else None
 
 
 def read(path):
@@ -412,7 +430,8 @@ def check_quick(cfg, errors):
     pu = prev.get("units", {}) if same_boot else {}
     pproc = prev.get("proc_cpu", {}) if same_boot else {}
     hot = prev.get("hot", {})
-    new_hot = {}
+    hot_secs = prev.get("hot_secs", {})
+    new_hot, new_secs = {}, {}
     quiet = set(cfg["quiet_apps"])
 
     members = {}
@@ -452,6 +471,7 @@ def check_quick(cfg, errors):
             top.append({"name": label, "unit": u["name"], "cpu": round(pct, 1), "anon": u["anon"]})
             if pct >= cfg["cpu_warn_pct"] and label not in quiet:
                 new_hot[path] = hot.get(path, 0) + 1
+                new_secs[path] = (hot_secs.get(path) or hot.get(path, 0) * interval) + interval
                 if new_hot[path] >= cfg["hot_samples"]:
                     p = busiest(path)
                     level = "alert" if pct >= cfg["cpu_alert_pct"] else "warn"
@@ -466,9 +486,12 @@ def check_quick(cfg, errors):
                             actions.append({"kind": "kill", "pid": p["pid"], "start": p["start"], "label": f"Stop {p['comm']}"})
                         if u["name"].endswith(".service") and not u["system"]:
                             actions.append({"kind": "stop-unit", "unit": u["name"], "label": "Stop service"})
+                    # A build or an update is busy for a while; only what stays busy needs the user.
+                    if new_secs[path] < cfg["cpu_minutes"] * 60:
+                        level = "info"
                     findings.append(finding(
-                        f"cpu:{label}:{level}", level, "Load", f"{label} uses {pct:.0f}% CPU",
-                        f"Busy for {new_hot[path] * interval / 60:.0f}+ minutes.{who}", actions,
+                        f"cpu:{label}:{'warn' if level == 'info' else level}", level, "Load", f"{label} uses {pct:.0f}% CPU",
+                        f"Busy for {new_secs[path] / 60:.0f}+ minutes.{who}", actions,
                         ref=u["name"], resource="cpu"))
         if u["anon"] >= cfg["unit_anon_warn_gb"] * GB and label not in quiet:
             findings.append(finding(f"mem:{label}", "warn", "Load", f"{label} holds {human(u['anon'])} of RAM",
@@ -577,6 +600,8 @@ def check_quick(cfg, errors):
                                 f"Btrfs has only {human(unalloc)} left for new blocks, even though more looks free. Free some space, then: sudo btrfs balance start -dusage=50 /",
                                 resource="disk"))
 
+    findings += guarded("disk errors", errors, disk_errors) or []
+
     top.sort(key=lambda t: t["cpu"], reverse=True)
     if rerun:
         # Run again too soon (Check now right after a timer): keep the last CPU picture and the
@@ -585,9 +610,9 @@ def check_quick(cfg, errors):
         top = old.get("top_cpu", [])
         findings += [f for f in old.get("findings", []) if f["key"].startswith(("cpu:", "loop:"))]
         cpu_pct = old.get("cpu_pct")
-        sample = {k: prev[k] for k in ("mono", "units", "hot", "proc_cpu", "cpu_busy", "cpu_total") if k in prev}
+        sample = {k: prev[k] for k in ("mono", "units", "hot", "hot_secs", "proc_cpu", "cpu_busy", "cpu_total") if k in prev}
     else:
-        sample = {"mono": mono, "units": {k: {"usec": v["usec"]} for k, v in units.items()}, "hot": new_hot,
+        sample = {"mono": mono, "units": {k: {"usec": v["usec"]} for k, v in units.items()}, "hot": new_hot, "hot_secs": new_secs,
                   "proc_cpu": {str(p["pid"]): [p["start"], p["cputime"]] for p in procs.values()},
                   "cpu_busy": busy, "cpu_total": total_ticks}
     if rerun:
@@ -601,6 +626,20 @@ def check_quick(cfg, errors):
                     key=lambda t: t["anon"], reverse=True)[:6]
     return {"findings": findings, "top_cpu": top[:6], "top_ram": by_ram, "pressure": pressure,
             "cpu_pct": cpu_pct, "memory": mem, "disk": disk}
+
+
+def disk_errors():
+    """Btrfs keeps a count of read, write and checksum errors per disk. The count is part of the
+    key: ignoring today's errors never hides the next one."""
+    out = []
+    for f in sorted(Path("/sys/fs/btrfs").glob("*/devinfo/*/error_stats")):
+        counts = {k: int(v) for k, v in re.findall(r"^(\w+)_errs (\d+)$", read(f), re.M) if int(v)}
+        if counts:
+            what = ", ".join(f"{v} {k}" for k, v in counts.items())
+            out.append(finding(f"diskerr:{f.parts[4]}:{f.parts[6]}:{sum(counts.values())}", "alert", "Disk",
+                               "Your disk reported errors", f"Errors so far: {what}. Copy what you can't lose to another disk, "
+                               "then check it: sudo btrfs device stats /", resource="disk"))
+    return out
 
 
 def leftovers(procs, cfg):
@@ -763,14 +802,57 @@ def check_ports(cfg):
 
 
 PERSIST_FILES = ["~/.ssh/authorized_keys", "~/.bashrc", "~/.bash_profile", "~/.profile", "~/.zshrc",
-                 "~/.config/fish/config.fish", "/etc/ld.so.preload", "/etc/environment"]
+                 "~/.config/fish/config.fish", "/etc/ld.so.preload", "/etc/environment",
+                 "~/.config/hypr/autostart.lua", "~/.config/hypr/hyprland.lua"]
 PERSIST_DIRS = ["~/.config/omarchy/hooks", "~/.config/systemd/user", "~/.config/autostart",
-                "~/.config/uwsm", "/etc/pacman.d/hooks", "/etc/systemd/system", "/etc/cron.d",
+                "~/.config/uwsm", "~/.config/environment.d", "/etc/environment.d", "/etc/pacman.d/hooks", "/etc/systemd/system", "/etc/cron.d",
                 "/etc/profile.d"]  # sudoers is root-only: see the inventory "persist" merge below
 PACKAGED = ("/usr/lib/", "/usr/share/", "/usr/bin/")
+PLUGINS = "~/.config/omarchy/plugins"
+CLAUDE_FILES = ["~/.claude/settings.json", "~/.claude/settings.local.json"]
+# Places added in a later version: what is there at the first look counts as known, as after an install.
+COVERAGE = 2
+ADDED = re.compile(r"^(plugin:|claude:|file:(~/\.config/hypr/|~/\.config/environment\.d/|/etc/environment\.d/))")
 
 
-def startup_files(d, above=()):
+def plugin_code(folder):
+    """The files of a shell plugin that can run, one "name hash" per line: not its pictures and texts."""
+    top = os.path.realpath(folder)
+    lines = []
+
+    def stop(e):
+        raise e
+    for d, dirs, files in os.walk(top, onerror=stop):
+        lines += [f"{os.path.relpath(os.path.join(d, x), top)}/ ->{os.readlink(os.path.join(d, x))}"
+                  for x in dirs if os.path.islink(os.path.join(d, x))]
+        dirs[:] = [x for x in dirs if x not in (".git", "__pycache__")]
+        for x in files:
+            p = os.path.join(d, x)
+            if not os.path.isfile(p):
+                continue
+            if x.endswith((".qml", ".js", ".mjs", ".py", ".sh", ".lua", ".so")) or x in ("manifest.json", "qmldir") or os.access(p, os.X_OK):
+                lines.append(f"{os.path.relpath(p, top)} {hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16]}")
+    return "\n".join(sorted(lines)).encode(errors="surrogateescape")
+
+
+def claude_commands(path):
+    """Only the settings that make Claude Code run a command. The rest (it can hold keys) is left out."""
+    data = json.loads(Path(path).read_text())
+    keep = {k: data[k] for k in ("hooks", "statusLine", "fileSuggestion", "apiKeyHelper", "awsAuthRefresh",
+                                 "awsCredentialExport", "otelHeadersHelper") if data.get(k)}
+    plugins = sorted(k for k, on in (data.get("enabledPlugins") or {}).items() if on)
+    if plugins:
+        keep["enabledPlugins"] = plugins
+    return json.dumps(keep, indent=1, sort_keys=True).encode() if keep else b""
+
+
+def made_text(entry):
+    """The text behind an entry that is not simply a file. Raises when it can't be read."""
+    kind, _, name = entry.partition(":")
+    return plugin_code(expand(name)) if kind == "plugin" else claude_commands(expand(name))
+
+
+def startup_files(d, above=(), unread=None):
     """Everything below a startup folder, linked folders included (dotfiles managers link whole
     folders). Not into packaged ones (they change with every update), loops, or a parent of HOME."""
     real = os.path.realpath(d)
@@ -778,18 +860,39 @@ def startup_files(d, above=()):
         return
     try:
         items = sorted(Path(d).iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return
     except OSError:
+        if unread is not None:
+            unread.append(f"file:{tilde(d)}/")
         return
     for p in items:
         yield p
         if p.is_dir():
-            yield from startup_files(p, (*above, real))
+            yield from startup_files(p, (*above, real), unread)
+
+
+def guards():
+    """Protection that is on now, as startup entries: when one goes away it counts as removed.
+    None: can't tell."""
+    out = {}
+    conf = Path("/etc/ufw/ufw.conf")
+    if conf.exists():
+        text = read(conf)
+        active = (run(["systemctl", "is-active", "ufw.service"]).strip() or "?") if text else "?"
+        on = re.search(r"^ENABLED=yes\s*$", text, re.M) and active == "active"
+        off = text and (not re.search(r"^ENABLED=yes\s*$", text, re.M) or active in ("inactive", "failed"))
+        out["guard:firewall"] = True if on else False if off else None
+    out["guard:virus scanner"] = bool(shutil.which("clamscan", path="/usr/bin"))
+    return out
 
 
 def persistence_state():
     """Every way something can make itself run again: enabled units, startup files and their
-    contents, cron, and scripts in ~/.local/bin that hide a system command."""
-    entries = {}
+    contents, cron, and scripts in ~/.local/bin that hide a system command. Also the starts of
+    entries that couldn't be looked at this time (they are not gone), and of files that are
+    there but can't be read."""
+    entries, unread, locked_files = {}, [], set()
 
     def add_file(p, kind="file"):
         p = Path(p)
@@ -805,16 +908,40 @@ def persistence_state():
                 # so a change to the target shows up.
                 digest = hashlib.sha256(Path(real).read_bytes()).hexdigest()[:16]
                 entries[f"{kind}:{tilde(p)}"] = ("->" + os.readlink(p) + " " if p.is_symlink() else "") + digest
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             pass
+        except OSError:
+            locked_files.add(f"{kind}:{tilde(p)}")
 
     for f in PERSIST_FILES:
         add_file(expand(f))
     for d in PERSIST_DIRS:
-        for p in startup_files(expand(d)):
+        for p in startup_files(expand(d), unread=unread):
             add_file(p)
+    made = [f"claude:{f}" for f in CLAUDE_FILES if os.path.lexists(expand(f))]
+    try:
+        made += [f"plugin:{tilde(p)}" for p in sorted(expand(PLUGINS).iterdir()) if p.is_dir()]
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        unread.append("plugin:")
+    for key in made:
+        p = expand(key.partition(":")[2])
+        if key.startswith("plugin:") and os.path.realpath(p).startswith(PACKAGED):
+            entries[key] = "->" + os.path.realpath(p)
+            continue
+        try:
+            text = made_text(key)
+        except (OSError, ValueError, AttributeError):
+            unread.append(key)  # also a settings file that is just being written
+            continue
+        if text:
+            entries[key] = hashlib.sha256(text).hexdigest()[:16]
     for scope in ("--system", "--user"):
-        for line in run(["systemctl", scope, "list-unit-files", "--state=enabled", "--no-legend", "--plain"]).splitlines():
+        units = run_known(["systemctl", scope, "list-unit-files", "--state=enabled", "--no-legend", "--plain"])
+        if units is None:
+            unread.append(f"enabled:{scope[2:]}:")
+        for line in (units or "").splitlines():
             if line.split():
                 entries[f"enabled:{scope[2:]}:{line.split()[0]}"] = "on"
     # Root-only files (sudo rules), hashed by the root part. None = not known this run.
@@ -822,15 +949,129 @@ def persistence_state():
     entries["__root_persist__"] = None if persist is None else True
     for path, digest in (persist or {}).items():
         entries[f"file:{path}"] = digest
-    crontab = run(["crontab", "-l"]).strip()
+    crontab = run_known(["crontab", "-l"])
+    if crontab is None:
+        unread.append("cron:")
+    crontab = (crontab or "").strip()
     if crontab:
         entries["cron:user-crontab"] = hashlib.sha256(crontab.encode()).hexdigest()[:16]
-    local_bin = expand("~/.local/bin")
-    if local_bin.is_dir():
-        for p in local_bin.iterdir():
+    try:
+        for p in expand("~/.local/bin").iterdir():
             if (Path("/usr/bin") / p.name).exists() and os.access(p, os.X_OK):
                 add_file(p, "shadow")
-    return entries
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        unread.append("shadow:")
+    for k, on in guards().items():
+        if on:
+            entries[k] = "on"
+        elif on is None:
+            unread.append(k)
+    return entries, tuple(unread), locked_files
+
+
+# A removed startup entry is an everyday change, unless it was there to protect you. A mask
+# (a link to /dev/null) keeps something off, and a .d/*.conf file can hold a service's limits.
+PROTECTION = re.compile(r"^guard:|^claude:|ufw|firewall|nftables|iptables|clam|apparmor|fail2ban|opensnitch|usbguard|audit|"
+                        r"snapper|sudoers|scan|omarchy-housekeeping|pacman\.d/hooks|/omarchy/hooks/|\.d/[^/]+\.conf$", re.I)
+# Each of these is a card of its own, never one line among other changes.
+SPECIAL = re.compile(r"^(guard:|shadow:|file:(~/\.ssh/|/etc/sudoers|/etc/ld\.so\.preload))")
+
+
+def protects(entry, old, cfg):
+    return bool(PROTECTION.search(entry) or str(old) == "->/dev/null" or any(w and w in entry for w in cfg["protect"]))
+
+
+# ---- the last accepted text of startup files, so a change can be shown line by line
+
+COPIES = STATE / "copies"
+
+
+def copy_path(entry):
+    return COPIES / hashlib.sha256(entry.encode()).hexdigest()[:24]
+
+
+def shows_text(entry):
+    """SSH keys, sudo rules and the personal crontab are never copied or shown."""
+    return entry.startswith(("file:", "shadow:", "plugin:", "claude:")) and not entry.startswith(("file:~/.ssh/", "file:/etc/sudoers"))
+
+
+def entry_bytes(entry, value):
+    """The file's contents, only if they are exactly what the entry's value stands for."""
+    digest = str(value).split(" ")[-1]
+    if not shows_text(entry) or not re.fullmatch(r"[0-9a-f]{16}", digest):
+        return None
+    try:
+        if entry.startswith(("plugin:", "claude:")):
+            data = made_text(entry)
+            return data if hashlib.sha256(data).hexdigest()[:16] == digest else None
+        p = expand(entry.partition(":")[2])
+        if p.stat().st_size > 256 * 1024:
+            return None
+        data = p.read_bytes()
+    except (OSError, ValueError, AttributeError):
+        return None
+    return data if hashlib.sha256(data).hexdigest()[:16] == digest else None
+
+
+def keep_copy(entry, value):
+    path = copy_path(entry)
+    digest = str(value).split(" ")[-1]
+    try:
+        if hashlib.sha256(path.read_bytes()).hexdigest()[:16] == digest:
+            return
+    except OSError:
+        pass
+    data = entry_bytes(entry, value)
+    if data is None:
+        return
+    COPIES.mkdir(mode=0o700, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_bytes(data)  # umask 077: only this user can read it
+    os.replace(tmp, path)
+
+
+def show_diff(n):
+    """What changed in the startup file behind an issue, as plain text for the window."""
+    i = load_issues()["issues"].get(str(n))
+    found = [f for f in collect(config())[0] if i and issue_key(f["key"]) == i["key"]]
+    a = next((a for f in found for a in f["actions"] if a["kind"] == "accept-baseline"), None)
+    if not a:
+        return ["There is no startup change behind this one."]
+    entry, new = a["entry"], a["value"]
+    old = load_json(STATE / "baseline.json", {}).get(entry)
+    if new is None:
+        return ["It is gone."]
+    if not shows_text(entry):
+        return ["The contents are not shown for this kind of entry."]
+    if str(new).startswith("->") and " " not in str(new):
+        return [f"- link to {str(old)[2:]}" if str(old).startswith("->") else "", f"+ link to {new[2:]}"][0 if old else 1:]
+    after = entry_bytes(entry, new)
+    if after is None:
+        return ["The file changed since the check, is too big or can't be read. Scan again, or open it yourself."]
+    before = b""
+    if old is not None:
+        try:
+            before = copy_path(entry).read_bytes()
+        except OSError:
+            before = None
+        if before is None or hashlib.sha256(before).hexdigest()[:16] != str(old).split(" ")[-1]:
+            return ["There is no copy of the earlier version yet, so the changed lines can't be shown this time."]
+    if b"\0" in after or b"\0" in before:
+        return ["It is a program, not text."]
+    if entry.startswith("plugin:"):
+        was, now = (dict(x.rsplit(" ", 1) for x in t.decode(errors="replace").splitlines()) for t in (before, after))
+        return [f"{'+ new' if k not in was else '- removed' if k not in now else 'changed'}: {k}"
+                for k in sorted(was.keys() | now.keys()) if was.get(k) != now.get(k)][:200]
+    lines = [x for x in difflib.unified_diff(before.decode(errors="replace").splitlines(),
+                                             after.decode(errors="replace").splitlines(), lineterm="", n=0)
+             if not x.startswith(("---", "+++", "@@"))]
+    if not lines:
+        return ["Only spaces at the line ends or the link itself changed."]
+    more = len(lines) - 200
+    return [x[:300] + (" … (line cut)" if len(x) > 300 else "") for x in lines[:200]] + (
+        [f"… and {more} more lines: open the file to see them all"] if more > 0 else [])
 
 
 # Where a new top-level thing in $HOME usually belongs (the XDG base directory layout).
@@ -859,10 +1100,10 @@ def check_home():
                     "if not, dismiss this.", ref=n) for n in sorted(pending)]
 
 
-def check_persistence():
+def check_persistence(cfg, errors=None):
     findings = []
     base_path = STATE / "baseline.json"
-    current = persistence_state()
+    current, unread, locked_files = persistence_state()
     base = load_json(base_path, None)
     if not isinstance(base, dict) and base_path.exists():
         # Damaged: starting over quietly would accept every change that is waiting.
@@ -871,6 +1112,7 @@ def check_persistence():
     root_known = current.pop("__root_persist__", None)
     if base is None:
         save_json(base_path, current)
+        save_json(STATE / "coverage.json", COVERAGE)
         return findings
     root_keys = lambda d: {k for k in d if k.startswith(("file:/etc/sudoers",))}
     if root_known is None:
@@ -881,21 +1123,56 @@ def check_persistence():
         # First time the sudo rules are visible: remember them quietly, not as "New".
         base.update({k: current[k] for k in root_keys(current)})
         save_json(base_path, base)
+    # One failed look is quiet. Twice in a row is a blind spot, and "All good" would be a lie.
+    failed = load_json(STATE / "unread.json", {})
+    failed = {p: failed.get(p, 0) + 1 for p in unread if any(k.startswith(p) for k in base)}
+    save_json(STATE / "unread.json", failed)
+    blind = sorted(p.partition(":")[2].strip(":") or p.strip(":") for p, n in failed.items() if n >= 2)
+    if blind and errors is not None:
+        errors.append(f"startup items: couldn't look at {', '.join(blind)}, so changes there are not noticed")
+    if load_json(STATE / "coverage.json", 1) != COVERAGE:
+        base.update({k: v for k, v in current.items() if ADDED.search(k) and k not in base})
+        save_json(base_path, base)
+        save_json(STATE / "coverage.json", COVERAGE)
+    for key in base:
+        if key not in current and key in locked_files:
+            current[key] = "can't be read"  # there, but closed to us: a change, not a removal
+        elif key not in current and key.startswith(unread or ("\0",)):
+            current[key] = base[key]  # couldn't look this time: keep what was known
+    quiet = {k: v for k, v in current.items() if k.startswith("guard:") and k not in base}
+    if quiet:
+        base.update(quiet)  # protection that is on: remembered, so that switching it off shows
+        save_json(base_path, base)
+    COPIES.mkdir(mode=0o700, exist_ok=True)
+    wanted = {copy_path(k).name for k in base}
+    for f in COPIES.iterdir():
+        if f.name not in wanted:
+            f.unlink(missing_ok=True)
     for key in sorted(set(current) | set(base)):
         old, new = base.get(key), current.get(key)
         if old == new:
+            keep_copy(key, new)
             continue
         kind, _, name = key.partition(":")
         what = {"enabled": "Set to start on its own", "shadow": "Hides the system command of the same name",
-                "cron": "Scheduled task"}.get(kind, "Startup file")
+                "cron": "Scheduled task", "plugin": "Shell plugin", "claude": "Commands Claude Code runs on its own"}.get(kind, "Startup file")
         state = "new" if old is None else ("removed" if new is None else "changed")
         snap = re.search(r"var-lib-snapd-snap-(.+)\.mount$", name)  # else all of them read "var-lib-snapd-snap-…"
         label = "snap " + snap.group(1).replace("\\x2d", "-") if snap else short(name)
+        label = "Claude hooks" if kind == "claude" else label
         title = {"new": f"New: {label}", "changed": f"Changed: {label}", "removed": f"Removed: {label}"}[state]
-        level = "info" if state == "removed" else "warn"
-        findings.append(finding(f"persist:{key}:{new}", level, "Autostart", title,
-                                f"{what}: {name}. If you or an agent did this on purpose, accept it.",
-                                [{"kind": "accept-baseline", "entry": key, "value": new, "label": "Accept"}]))
+        accept = [{"kind": "accept-baseline", "entry": key, "value": new, "label": "Accept"}]
+        if kind == "guard":
+            findings.append(finding(f"persist:{key}:{new}", "alert", "Security", f"Your {name} is off or gone",
+                                    f"It was on before. Turn it on again, or accept this if you did it yourself.", accept))
+            continue
+        everyday = state == "removed" and not protects(key, old, cfg)
+        f = finding(f"persist:{key}:{new}", "info" if everyday else "warn", "Autostart", title,
+                    f"{what}: {name}." + ("" if everyday else " If you or an agent did this on purpose, accept it."), accept)
+        f["everyday"] = everyday
+        if not everyday and not SPECIAL.search(key):
+            f["group"] = "startup"
+        findings.append(f)
     return findings
 
 
@@ -911,8 +1188,15 @@ def check_hourly(cfg, errors):
     roots = {str(expand(d)) for d in cfg["growth_dirs"]}
     if old and now - old["t"] > 3 * 3600:
         span = (now - old["t"]) / 3600
+        was, fresh = old["sizes"], Counter()  # fresh: per folder, its new names minus the names that went away
+        for p in sizes.keys() ^ was.keys():
+            fresh[os.path.dirname(p)] += sizes.get(p, 0) - was.get(p, 0)
         for p, size in sizes.items():
-            grew = size - old["sizes"].get(p, size)
+            # Not there a day ago: a new folder counts in full, a renamed one only for what it gained.
+            # Never more than its parent gained. Parent not measured then: nothing to compare.
+            top = os.path.dirname(p)
+            gained = sizes.get(top, 0) - was.get(top, sizes.get(top, 0))
+            grew = size - was[p] if p in was else min(size, gained, fresh[top])
             if p not in roots and grew >= cfg["growth_gb_24h"] * GB:
                 findings.append(finding(f"grow:{p}", "warn", "Disk", f"{short(p)} grew {human(grew)}",
                                         f"{tilde(p)}: in {span:.0f} hours, now {human(size)}. Something keeps writing here.",
@@ -949,7 +1233,7 @@ def check_hourly(cfg, errors):
                 for k, n in counts.items() if n >= cfg["journal_lines_per_hour"]]
     findings += guarded("journal", errors, journal) or []
     findings += guarded("ports", errors, check_ports, cfg) or []
-    findings += guarded("autostart", errors, check_persistence) or []
+    findings += guarded("autostart", errors, check_persistence, cfg, errors) or []
     findings += guarded("home folder", errors, check_home) or []
 
     reclaim_extra = {"pkg_cache": pkg_prunable(),
@@ -1178,6 +1462,7 @@ def check_daily(cfg, errors):
     partial = guarded("partial files", errors, partials) or []
 
     share = guarded("share", errors, du_children, "~/.local/share", cfg["share_exclude"]) or {}
+    share.pop(str(expand("~/.local/share")), None)  # du's last line is the folder itself
 
     def drag():
         """Background services that never spike but add up: CPU-hours yesterday."""
@@ -1198,7 +1483,7 @@ def check_daily(cfg, errors):
             if name in GENERIC_TOOLS:
                 continue  # "bash ran 25 000 times" can't be acted on; sleep stays, it marks polling loops
             if n >= cfg["exec_per_day"]:
-                out.append(finding(f"execs:{name}", "warn", "Load", f"{name} was started {n:,} times yesterday",
+                out.append(finding(f"execs:{name}", "info", "Load", f"{name} was started {n:,} times yesterday",
                                    "Something runs it in a tight loop (polling). Find the script that calls it.",
                                    resource="cpu"))
         return out
@@ -1218,9 +1503,11 @@ def check_daily(cfg, errors):
 #   answered  the agent says it is fine, but    later     ignored for now: until it gets worse,
 #             only the user may accept it                 or for later_days
 #                                             accepted  ignored for good
+#   noted     an everyday change, or a problem that hasn't lasted yet: only in the history
 OPEN = ("open", "asked", "answered")
 WORDS = {"open": "to decide", "asked": "with the agent", "answered": "agent answered, your OK needed",
-         "fixed": "fixed", "gone": "went away", "later": "ignored for now", "accepted": "ignored for good"}
+         "fixed": "fixed", "gone": "went away", "later": "ignored for now", "accepted": "ignored for good",
+         "noted": "only written down"}
 SET_WORDS = {"good": "accepted", "later": "later", "fixed": "fixed", "gone": "gone", "open": "open"}
 # These describe what is happening right now and end by themselves; the rest stays until someone acts.
 TEMPORARY = ("cpu:", "mem:", "leak:", "psi:", "swap:", "zombies", "leftover:", "loop:", "failed:", "spam:",
@@ -1228,6 +1515,8 @@ TEMPORARY = ("cpu:", "mem:", "leak:", "psi:", "swap:", "zombies", "leftover:", "
 # How long after a fix a check can still see the old situation: these look back a day.
 LOOKS_BACK = {"drag:": 2 * DAY, "execs:": 2 * DAY, "grow:": DAY}
 ACCEPT_KINDS = ("accept-baseline", "accept-known")
+# These often end by themselves: they need the user only when seen for this long without a break.
+LASTS = {"spam:": 50 * 60, "failed:": 8 * 60, "psi:": 30 * 60}
 
 
 def issue_key(key):
@@ -1316,8 +1605,14 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
         if not i:
             i = by_key[k] = new_issue(db, k, f["title"])
             settle(i, "open", "check")
-        if i.pop("absent", None):
+        fresh = i.pop("absent", None)
+        if fresh:
             i["times"] += 1
+        seen_at = f.get("seen", now)
+        if fresh or "since" not in i:
+            i["since"] = seen_at if fresh else min(seen_at, i["t"])
+        lasts = next((v for p, v in LASTS.items() if k.startswith(p)), 0)
+        everyday = f["level"] == "info" or seen_at - i["since"] < lasts
         i.update({"title": f["title"], "detail": f["detail"], "level": f["level"], "section": f["section"],
                   "fkey": f["key"], "period": f.get("period"), "last": now})
         accepts = any(a["kind"] in ACCEPT_KINDS for a in f["actions"])
@@ -1331,6 +1626,12 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
             if status != "accepted":
                 settle(i, "accepted", "you")
             i["listed"] = True
+        elif everyday and not (paused and i.get("listed")):
+            if status in OPEN or status == "accepted" or (status in ("noted", "fixed", "gone") and fresh):
+                i.pop("listed", None)
+                settle(i, "noted", "check")
+        elif status == "noted":
+            settle(i, "open", "check", "It keeps going" if lasts or k.startswith("cpu:") else "")
         elif status == "accepted" and not (paused and i.get("listed")):
             settle(i, "open", "check", "It got worse" if i.get("listed") and any(issue_key(x) == k for x in ignore) else "It is back")
             i.pop("listed", None)
@@ -1347,6 +1648,11 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
             settle(i, "open", "check", "No answer from the agent in a day")
         if i["status"] in OPEN:
             shown.append(f)
+            if f.get("group"):  # one event, one card: what the same check found
+                i.setdefault("found_at", seen_at)
+                f["group"] = f"{f['group']}|{i['found_at']:.0f}"
+        else:
+            i.pop("found_at", None)
         f.update({"issue": i["n"], "status": i["status"], "status_t": i["t"], "by": i["by"], "why": i["why"],
                   "temp": i["temp"], "times": i["times"], "can_accept": i["can_accept"], "can_later": i["can_later"], "rev": revs[k]})
 
@@ -1375,6 +1681,7 @@ def sync_issues(db, findings, cfg, failed, pct, paused=False):
         if i["status"] == "gone" and now - i["t"] > 30 * DAY and all(e["by"] == "check" for e in i["events"]):
             del db["issues"][n]
     settled = sorted((i for i in db["issues"].values() if i["status"] in ("gone", "fixed")
+                      or i["status"] == "noted" and i["key"] not in seen
                       or i["status"] == "accepted" and not i.get("listed")), key=lambda i: i["t"])
     for i in settled[:max(0, len(settled) - 500)]:
         del db["issues"][str(i["n"])]
@@ -1429,6 +1736,7 @@ def accept_change(f):
         base.pop(a["entry"], None)
     else:
         base[a["entry"]] = a["value"]
+        keep_copy(a["entry"], a["value"])
     save_json(STATE / "baseline.json", base)
 
 
@@ -1621,7 +1929,7 @@ def collect(cfg):
         local = path.startswith("/usr/local/")
         # Not hideable (same-user malware would hide itself), but it can be accepted: that
         # remembers this exact file, so a replaced or changed file shows up again.
-        findings.append(finding(f"unowned:{path}", "info" if local else "warn", "Security",
+        findings.append(finding(f"unowned:{path}", "warn", "Security",
                                 f"{'Hand-installed' if local else 'Unknown program'}: {os.path.basename(path)}",
                                 f"{path}. Not from any package. Fine if you or an agent put it there." if local
                                 else f"{path}. In a folder only pacman should write to, but no package installed it. Find out who put it there.",
@@ -1645,6 +1953,10 @@ def build_report(cfg):
         failed |= {None, *PERIODS}
     shown, drop = sync_issues(db, findings, cfg, failed, sections["quick"].get("disk", {}).get("pct", 0), paused)
     save_json(STATE / "issues.json", db)
+    # Written in the history first, then forgotten: when a removed entry returns it is new again.
+    removed = [f for f in findings if f.get("everyday") and f.get("status") == "noted"]
+    for f in removed:
+        accept_change(f)
     if drop:
         edit_ignore(drop=drop)
         cfg["ignore"] = [k for k in cfg["ignore"] if k not in drop]
@@ -2181,6 +2493,8 @@ def main(argv):
             print(f"HK-{n}: {WORDS[status]}")
     elif cmd == "issues":
         list_issues(argv[2] if len(argv) > 2 else "")
+    elif cmd == "diff" and len(argv) == 3:
+        print("\n".join(printable(x) for x in show_diff(issue_number(argv[2]))))
     elif cmd == "agent" and len(argv) >= 3:
         launch_agent([issue_number(x) for x in argv[2:]])
     elif cmd == "text":
