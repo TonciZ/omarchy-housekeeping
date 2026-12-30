@@ -1019,6 +1019,104 @@ class Changes(IssueCase):
         finally:
             key.unlink()
 
+    def link_to(self, name, text, mode=0o644):
+        target = hk.HOME / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        target.chmod(mode)
+        self.addCleanup(target.unlink, missing_ok=True)
+        self.rc.unlink(missing_ok=True)
+        self.rc.symlink_to(target)
+        return target
+
+    def saved(self):
+        return [f.read_text() for f in hk.COPIES.iterdir()]
+
+    def test_a_link_to_a_private_file_is_never_copied_or_shown(self):
+        for name, mode in ((".ssh/id_ed25519", 0o644), ("dots/.gnupg/x", 0o644), (".aws/credentials", 0o644),
+                           ("certs/site.pem", 0o644), ("notes/plain-name", 0o600)):
+            with self.subTest(name):
+                (hk.STATE / "baseline.json").unlink(missing_ok=True)
+                target = self.link_to(name, "TOPSECRET\n", mode)
+                self.look(), self.look()
+                self.assertEqual(self.saved(), [])
+                target.write_text("TOPSECRET 2\n")
+                shown = self.look()
+                self.assertEqual(len(shown), 1, "the change is still reported")
+                self.assertIn("private file", shown[0][0])
+                self.assertEqual(self.saved(), [])
+
+    def test_a_link_through_another_link_or_a_linked_folder_is_followed(self):
+        target = self.link_to(".ssh/id_rsa", "TOPSECRET\n")
+        for hop, to in ((hk.HOME / "hop", target), (hk.HOME / "hopdir", target.parent)):
+            hop.symlink_to(to)
+            self.addCleanup(hop.unlink)
+        for via in ("hop", "hopdir/id_rsa"):
+            self.rc.unlink()
+            self.rc.symlink_to(hk.HOME / via)
+            (hk.STATE / "baseline.json").unlink(missing_ok=True)
+            self.look(), self.look()
+            self.assertEqual(self.saved(), [], via)
+
+    def test_a_linked_dotfile_still_shows_its_lines(self):
+        target = self.link_to("dots/bashrc", "one\n")
+        self.look(), self.look()
+        self.assertEqual(self.saved(), ["one\n"])
+        target.write_text("two\n")
+        self.assertEqual(self.look(), [["-one", "+two"]])
+
+    def test_a_copy_goes_when_its_file_becomes_private(self):
+        target = self.link_to("dots/bashrc", "one\n")
+        self.look(), self.look()
+        target.chmod(0o600)
+        self.look()
+        self.assertEqual(self.saved(), [])
+
+    def test_older_copies_are_cleared_once_even_when_the_file_is_gone(self):
+        target = self.link_to(".ssh/id_rsa", "TOPSECRET\n")
+        self.look()
+        entry = "file:~/.bashrc"
+        hk.COPIES.mkdir(exist_ok=True)
+        hk.copy_path(entry).write_text("TOPSECRET\n")  # as 1.5.1 left it
+        (hk.STATE / "copies-rule.json").unlink(missing_ok=True)
+        target.unlink()
+        self.look()
+        self.assertEqual(self.saved(), [])
+        self.rc.unlink()
+        self.rc.write_text("plain\n")
+        (hk.STATE / "baseline.json").unlink()
+        self.look(), self.look()
+        self.assertEqual(self.saved(), ["plain\n"], "ordinary copies are made again")
+
+    def old_copy(self):
+        hk.COPIES.mkdir(exist_ok=True)
+        hk.copy_path("file:~/.bashrc").write_text("TOPSECRET\n")
+        (hk.STATE / "copies-rule.json").unlink(missing_ok=True)
+
+    def test_older_copies_go_even_with_a_damaged_baseline(self):
+        self.look()
+        self.old_copy()
+        (hk.STATE / "baseline.json").write_text("{broken")
+        with mock.patch.object(hk, "persistence_state", return_value=({}, (), set())):
+            hk.check_persistence(dict(hk.DEFAULTS))
+        self.assertEqual(self.saved(), [])
+
+    def test_an_older_copy_is_not_shown_before_the_first_scan(self):
+        self.link_to(".ssh/id_rsa", "TOPSECRET\n")
+        self.look(), self.look()
+        self.link_to("dots/bashrc", "plain\n")
+        self.look()
+        self.old_copy()
+        shown = hk.show_diff(self.issue(hk.load_json(hk.STATE / "report.json", {})["findings"][0]["key"])["n"])
+        self.assertNotIn("TOPSECRET", "\n".join(shown))
+        self.assertIn("no copy", shown[0])
+
+    def test_a_pipe_does_not_hang_the_check(self):
+        self.look(), self.look()
+        self.rc.unlink()
+        os.mkfifo(self.rc)
+        self.assertFalse(hk.is_private("file:~/.bashrc"))
+
 
 class AskAgent(IssueCase):
     """The read-first preview and the prompt."""

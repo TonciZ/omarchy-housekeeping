@@ -131,7 +131,10 @@ that asks for your password. Afterwards the tab shows how much was freed. Folder
   running as you could remove an ordinary startup item and you would only see it in History. It can't
   add or change one quietly this way. No check that runs as you can stop a program that also runs as you.
 - To show changed lines it keeps a private copy (readable only by you) of the startup files you
-  accepted, in `~/.local/state/omarchy-housekeeping/copies`. SSH keys, sudo rules and your personal crontab are never copied or shown. Of
+  accepted, in `~/.local/state/omarchy-housekeeping/copies`. SSH keys, sudo rules and your personal crontab are never copied or shown.
+  The same goes for a startup file that links to a known place for keys and logins (such as
+  `~/.ssh`, `~/.gnupg` or a `.pem` file), or to a file whose own permissions keep other users out: a
+  change to it is still reported, without its contents. Of
   Claude's settings only the commands are copied, of a plugin only file names and fingerprints.
 - **Stop** checks the process again before acting (start time and owner, through a
   pidfd), and never offers to stop the desktop, sound or the bar.

@@ -986,15 +986,63 @@ def protects(entry, old, cfg):
 # ---- the last accepted text of startup files, so a change can be shown line by line
 
 COPIES = STATE / "copies"
+COPIES_RULE = 2  # what may be copied; a higher number clears the older copies once
 
 
 def copy_path(entry):
     return COPIES / hashlib.sha256(entry.encode()).hexdigest()[:24]
 
 
+def clear_old_copies():
+    """Copies from before 1.5.2 can hold a private file behind a link, and nothing tells which:
+    all of them go once, and are made again for what is unchanged. Before any copy is used."""
+    if load_json(STATE / "copies-rule.json", 1) == COPIES_RULE:
+        return
+    for f in COPIES.glob("*"):
+        f.unlink(missing_ok=True)
+    save_json(STATE / "copies-rule.json", COPIES_RULE)
+
+
 def shows_text(entry):
     """SSH keys, sudo rules and the personal crontab are never copied or shown."""
     return entry.startswith(("file:", "shadow:", "plugin:", "claude:")) and not entry.startswith(("file:~/.ssh/", "file:/etc/sudoers"))
+
+
+# Where keys and logins live: never copied or shown, also when a startup file only links there.
+PRIVATE = re.compile(r"/(\.ssh|\.gnupg|\.pki|\.aws|\.azure|\.kube|\.docker|\.password-store|keyrings|\.config/gcloud|\.mozilla|"
+                     r"sudoers|sudoers\.d|shadow|gshadow|system-connections|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.git-credentials|"
+                     r"\.?credentials(\.json)?|\.env(\.[^/]*)?|id_(rsa|dsa|ecdsa|ed25519)[^/]*|[^/]+\.(pem|key|p12|pfx|kdbx|gpg|age))(/|$)", re.I)
+
+
+class PrivateFile(Exception):
+    """The contents may not be copied or shown."""
+
+
+def open_text(entry):
+    """The startup file behind an entry, opened. PrivateFile when what was really opened, links
+    followed, is a private place, or a link leads to a file that other users can't read."""
+    p = expand(entry.partition(":")[2])
+    f = open(p, "rb", opener=lambda n, flags: os.open(n, flags | os.O_NONBLOCK))  # a pipe must not hang the check
+    try:
+        real = os.readlink(f"/proc/self/fd/{f.fileno()}")
+        if PRIVATE.search(real) or (real != os.path.abspath(p) and not os.fstat(f.fileno()).st_mode & 0o004):
+            raise PrivateFile(entry)
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
+def is_private(entry):
+    if not entry.startswith(("file:", "shadow:")):
+        return False
+    try:
+        open_text(entry).close()
+    except PrivateFile:
+        return True
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def entry_bytes(entry, value):
@@ -1006,11 +1054,11 @@ def entry_bytes(entry, value):
         if entry.startswith(("plugin:", "claude:")):
             data = made_text(entry)
             return data if hashlib.sha256(data).hexdigest()[:16] == digest else None
-        p = expand(entry.partition(":")[2])
-        if p.stat().st_size > 256 * 1024:
-            return None
-        data = p.read_bytes()
-    except (OSError, ValueError, AttributeError):
+        with open_text(entry) as f:
+            if os.fstat(f.fileno()).st_size > 256 * 1024:
+                return None
+            data = f.read()
+    except (OSError, ValueError, AttributeError, PrivateFile):
         return None
     return data if hashlib.sha256(data).hexdigest()[:16] == digest else None
 
@@ -1034,6 +1082,7 @@ def keep_copy(entry, value):
 
 def show_diff(n):
     """What changed in the startup file behind an issue, as plain text for the window."""
+    clear_old_copies()
     i = load_issues()["issues"].get(str(n))
     found = [f for f in collect(config())[0] if i and issue_key(f["key"]) == i["key"]]
     a = next((a for f in found for a in f["actions"] if a["kind"] == "accept-baseline"), None)
@@ -1047,6 +1096,8 @@ def show_diff(n):
         return ["The contents are not shown for this kind of entry."]
     if str(new).startswith("->") and " " not in str(new):
         return [f"- link to {str(old)[2:]}" if str(old).startswith("->") else "", f"+ link to {new[2:]}"][0 if old else 1:]
+    if is_private(entry):
+        return ["The contents are not shown: this is, or links to, a private file."]
     after = entry_bytes(entry, new)
     if after is None:
         return ["The file changed since the check, is too big or can't be read. Scan again, or open it yourself."]
@@ -1101,6 +1152,7 @@ def check_home():
 
 
 def check_persistence(cfg, errors=None):
+    clear_old_copies()
     findings = []
     base_path = STATE / "baseline.json"
     current, unread, locked_files = persistence_state()
@@ -1144,7 +1196,7 @@ def check_persistence(cfg, errors=None):
         base.update(quiet)  # protection that is on: remembered, so that switching it off shows
         save_json(base_path, base)
     COPIES.mkdir(mode=0o700, exist_ok=True)
-    wanted = {copy_path(k).name for k in base}
+    wanted = {copy_path(k).name for k in base if not is_private(k)}
     for f in COPIES.iterdir():
         if f.name not in wanted:
             f.unlink(missing_ok=True)
